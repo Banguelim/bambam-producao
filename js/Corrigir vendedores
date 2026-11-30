@@ -1,0 +1,344 @@
+// Corrigir vendedores das parcelas a partir da planilha de Excel (a planilha é a fonte certa).
+// Fluxo: escolher planilha -> comparar com o Financeiro (só leitura) -> conferir a prévia ->
+// aplicar (com cópia de segurança e opção de desfazer). Nada é gravado antes de confirmar.
+
+// ================= PARTE 1: funções puras (sem tela) =================
+const semAcento = s => String(s == null ? '' : s).normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+const soDig = s => String(s == null ? '' : s).replace(/\D/g, '');
+const normNome = s => semAcento(s).toUpperCase().replace(/\s+/g, ' ').trim();
+const normTxt = s => semAcento(s).toLowerCase().replace(/[^a-z0-9]/g, '');
+
+// "R$ 1.867,60" / " R$ -   " / "-R$ 27,90" / número  ->  número (ou null)
+function parseValor(v) {
+  if (typeof v === 'number') return Math.round(v * 100) / 100;
+  let s = String(v == null ? '' : v).replace(/R\$/g, '').replace(/\s/g, '');
+  if (!s || s === '-') return 0;
+  const neg = s.startsWith('-');
+  s = s.replace(/^-/, '').replace(/\./g, '').replace(',', '.');
+  const n = parseFloat(s);
+  if (isNaN(n)) return null;
+  return Math.round((neg ? -n : n) * 100) / 100;
+}
+// número de série do Excel ou texto dd/mm/aa(aa)  ->  "AAAA-MM-DD" (ou null)
+function parseData(v) {
+  if (v == null || v === '') return null;
+  if (typeof v === 'number') {
+    if (v < 1000) return null;
+    return new Date(Date.UTC(1899, 11, 30) + Math.floor(v) * 86400000).toISOString().slice(0, 10);
+  }
+  const m = String(v).trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+  if (!m) return null;
+  let ano = parseInt(m[3]);
+  if (ano < 100) ano += 2000;
+  const mes = String(parseInt(m[2])).padStart(2, '0'), dia = String(parseInt(m[1])).padStart(2, '0');
+  return `${ano}-${mes}-${dia}`;
+}
+// "NF 8446- Parcela 1 ..." -> "8446-1"  (identifica a parcela dentro da nota)
+function nfParcela(h) {
+  const t = semAcento(h).toLowerCase();
+  const nf = t.match(/nf\s*0*(\d{3,6})/) || t.match(/^\s*0*(\d{4})\s*[-–]/);
+  const pc = t.match(/parcela\s*([a-z0-9]+)/) || t.match(/^\s*\d{4}\s*[-–]\s*(\d+)/);
+  return nf && pc ? `${nf[1]}-${pc[1]}` : null;
+}
+
+// Lê a matriz da planilha (linhas x colunas) e devolve as linhas úteis
+function lerPlanilha(aoa) {
+  let h = -1;
+  for (let i = 0; i < Math.min(aoa.length, 30); i++) {
+    const cels = (aoa[i] || []).map(c => normTxt(c));
+    if (cels.some(c => c.startsWith('razao')) && cels.includes('vendedor')) { h = i; break; }
+  }
+  if (h < 0) throw new Error('Não achei a linha de títulos (RAZÃO SOCIAL ... VENDEDOR) na planilha.');
+  const cab = aoa[h].map(c => normTxt(c));
+  const col = (pred) => cab.findIndex(pred);
+  const idx = {
+    status: col(c => c === 'status'),
+    razao: col(c => c.startsWith('razao')),
+    venc: col(c => c.startsWith('datavic') || c.startsWith('datavenc')),
+    valor: col(c => c === 'valor'),
+    pag: col(c => c.startsWith('datapag')),
+    cnpj: col(c => c.startsWith('cnpj')),
+    vend: col(c => c === 'vendedor'),
+    hist: col(c => c.startsWith('historico')),
+  };
+  ['razao', 'venc', 'valor', 'vend'].forEach(k => { if (idx[k] < 0) throw new Error('Coluna não encontrada na planilha: ' + k); });
+  const linhas = [];
+  for (let i = h + 1; i < aoa.length; i++) {
+    const r = aoa[i] || [];
+    const razao = String(r[idx.razao] == null ? '' : r[idx.razao]).trim();
+    const valor = parseValor(r[idx.valor]);
+    if (!razao && !valor) continue;
+    linhas.push({
+      linha: i + 1,
+      status: idx.status >= 0 ? String(r[idx.status] || '').trim() : '',
+      razao,
+      venc: parseData(r[idx.venc]),
+      valor,
+      pag: idx.pag >= 0 ? parseData(r[idx.pag]) : null,
+      cnpj: idx.cnpj >= 0 ? soDig(r[idx.cnpj]) : '',
+      vendedor: normNome(r[idx.vend]),
+      hist: idx.hist >= 0 ? String(r[idx.hist] == null ? '' : r[idx.hist]).replace(/\s+/g, ' ').trim() : ''
+    });
+  }
+  return linhas;
+}
+
+// Casa cada linha da planilha com UMA parcela do Financeiro (uma parcela nunca é usada duas vezes)
+function casar(linhas, parcelas) {
+  const info = parcelas.map(p => ({
+    p,
+    cnpj: soDig(p.cnpj),
+    nome: normNome(p.cliente),
+    valores: [...new Set([p.valor_original, p.valor].filter(x => x != null).map(x => Math.round(x * 100) / 100))],
+    vencs: [...new Set([p.data_vencimento, p.vencimento_original].filter(Boolean))],
+    hist: normTxt(p.historico),
+    nfp: nfParcela(p.historico)
+  }));
+  const usadas = new Set();
+  const pares = [], semPar = [], ambiguas = [];
+  const escolher = (L, cands) => {
+    if (cands.length === 1) return { ok: cands[0] };
+    const h = normTxt(L.hist), nfp = nfParcela(L.hist);
+    let r = cands.filter(c => c.hist && c.hist === h);
+    if (r.length !== 1) r = cands.filter(c => c.nfp && c.nfp === nfp);
+    if (r.length === 1) return { ok: r[0] };
+    return { amb: cands };
+  };
+  const pendentes = [];
+  linhas.forEach(L => {
+    const livres = info.filter(x => !usadas.has(x.p.id));
+    let cands = [], metodo = '';
+    if (L.cnpj.length >= 11) {
+      cands = livres.filter(x => x.cnpj === L.cnpj && x.valores.includes(L.valor) && L.venc && x.vencs.includes(L.venc));
+      metodo = 'CNPJ + vencimento + valor';
+    }
+    if (!cands.length && L.cnpj.length >= 11 && nfParcela(L.hist)) {
+      cands = livres.filter(x => x.cnpj === L.cnpj && x.valores.includes(L.valor) && x.nfp === nfParcela(L.hist));
+      metodo = 'CNPJ + valor + NF/parcela';
+    }
+    if (!cands.length && L.razao) {
+      cands = livres.filter(x => x.nome === normNome(L.razao) && x.valores.includes(L.valor) && L.venc && x.vencs.includes(L.venc));
+      metodo = 'nome + vencimento + valor';
+    }
+    if (!cands.length) { semPar.push(L); return; }
+    const e = escolher(L, cands);
+    if (e.ok) { usadas.add(e.ok.p.id); pares.push({ linha: L, parcela: e.ok.p, metodo }); }
+    else ambiguas.push({ linha: L, cands: e.amb.map(c => c.p) });
+  });
+  const parcelasSemLinha = info.filter(x => !usadas.has(x.p.id)).map(x => x.p);
+  return { pares, semPar, ambiguas, parcelasSemLinha };
+}
+
+// ================= PARTE 2: tela =================
+// ==== UI ====
+let linhasPlanilha = [];
+let resultado = null;
+let clientesPorId = new Map(), clientesPorNome = new Map();
+let vendCadastrados = new Set();
+let planoCorrecao = [];
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+async function init() {
+  await protegerRota();
+  $('f-planilha').addEventListener('change', lerArquivo);
+  $('btn-comparar').addEventListener('click', comparar);
+  $('btn-aplicar').addEventListener('click', aplicar);
+  $('btn-desfazer').addEventListener('click', desfazer);
+  $('btn-relatorio').addEventListener('click', baixarRelatorio);
+  atualizarBotaoDesfazer();
+}
+
+async function lerArquivo() {
+  const f = $('f-planilha').files[0];
+  if (!f) return;
+  try {
+    const buf = await f.arrayBuffer();
+    const wb = XLSX.read(buf, { type: 'array' });
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: '' });
+    linhasPlanilha = lerPlanilha(aoa);
+    const semVend = linhasPlanilha.filter(l => !l.vendedor).length;
+    $('info-arquivo').innerHTML = `✓ <b>${linhasPlanilha.length}</b> linhas lidas de "${esc(f.name)}" (aba "${esc(wb.SheetNames[0])}")` +
+      (semVend ? ` — <span style="color:var(--warning)">${semVend} sem vendedor na planilha (essas não serão alteradas)</span>` : '');
+    $('btn-comparar').disabled = false;
+    $('previa').style.display = 'none';
+  } catch (e) {
+    console.error(e);
+    $('info-arquivo').innerHTML = `<span style="color:var(--text-danger)">✗ ${esc(e.message)}</span>`;
+    $('btn-comparar').disabled = true;
+  }
+}
+
+async function comparar() {
+  const btn = $('btn-comparar');
+  btn.disabled = true;
+  $('estado').textContent = '⏳ Lendo as parcelas do Financeiro (só leitura)...';
+  try {
+    const [parcelas, clientes, vendedores] = await Promise.all([listarTodasContasReceber(), listarClientes(), listarVendedores()]);
+    clientesPorId = new Map(clientes.map(c => [String(c.id), c]));
+    clientesPorNome = new Map(clientes.map(c => [normNome(c.nome), c]));
+    vendCadastrados = new Set(vendedores.map(v => normNome(v.nome)));
+    const ativas = parcelas.filter(p => p.status !== 'agrupada');
+    resultado = casar(linhasPlanilha.filter(l => l.vendedor), ativas);
+    montarPlano();
+    renderPrevia(ativas.length);
+    $('estado').textContent = `Pronto: ${parcelas.length} parcelas lidas do Financeiro.`;
+  } catch (e) {
+    console.error(e);
+    $('estado').innerHTML = `<span style="color:var(--text-danger)">✗ Erro: ${esc(e.message)}</span>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function vendAtual(p) {
+  const cli = clientesPorId.get(String(p.cliente_id)) || clientesPorNome.get(normNome(p.cliente));
+  return normNome(p.vendedor || cli?.vendedor || '');
+}
+
+// Separa: diferentes (corrigir), iguais mas não gravadas (proteger) e iguais já gravadas
+function montarPlano() {
+  planoCorrecao = [];
+  resultado.contagem = { diferente: 0, protegida: 0, ok: 0 };
+  resultado.pares.forEach(par => {
+    const p = par.parcela, novo = par.linha.vendedor;
+    const gravado = normNome(p.vendedor || '');
+    const atual = vendAtual(p);
+    if (gravado === novo) { resultado.contagem.ok++; par.tipo = 'ok'; return; }
+    if (atual === novo) { resultado.contagem.protegida++; par.tipo = 'protegida'; }
+    else { resultado.contagem.diferente++; par.tipo = 'diferente'; }
+    par.atual = atual; par.novo = novo;
+    planoCorrecao.push(par);
+  });
+}
+
+function renderPrevia(totalParcelas) {
+  const r = resultado, c = r.contagem;
+  $('previa').style.display = '';
+  const porVend = {};
+  linhasPlanilha.filter(l => l.vendedor).forEach(l => { porVend[l.vendedor] = (porVend[l.vendedor] || 0) + 1; });
+  const faltam = Object.keys(porVend).filter(n => !vendCadastrados.has(n));
+  $('resumo').innerHTML = `
+    <div class="cards">
+      <div class="cartao"><div class="k">Casaram com o Financeiro</div><div class="v">${r.pares.length}</div></div>
+      <div class="cartao"><div class="k">A corrigir (vendedor diferente)</div><div class="v warn">${c.diferente}</div></div>
+      <div class="cartao"><div class="k">Certas, mas sem vendedor gravado</div><div class="v">${c.protegida}</div></div>
+      <div class="cartao"><div class="k">Já certas e gravadas</div><div class="v ok">${c.ok}</div></div>
+      <div class="cartao"><div class="k">Sem parcela correspondente</div><div class="v ${r.semPar.length ? 'danger' : ''}">${r.semPar.length}</div></div>
+      <div class="cartao"><div class="k">Casamento duvidoso (não mexo)</div><div class="v ${r.ambiguas.length ? 'danger' : ''}">${r.ambiguas.length}</div></div>
+    </div>
+    <div class="aviso">Parcelas do Financeiro (${totalParcelas}) sem linha na planilha: <b>${r.parcelasSemLinha.length}</b> (essas ficam como estão).</div>`;
+
+  $('vendedores-planilha').innerHTML = `<b>Vendedores na planilha:</b> ` +
+    Object.entries(porVend).sort((a, b) => b[1] - a[1]).map(([n, q]) =>
+      `<span class="chip ${vendCadastrados.has(n) ? '' : 'falta'}">${esc(n)} (${q})${vendCadastrados.has(n) ? '' : ' — não cadastrado'}</span>`).join(' ');
+  $('cad-faltam').style.display = faltam.length ? '' : 'none';
+  $('cad-faltam-txt').textContent = faltam.join(', ');
+
+  const linhasTab = planoCorrecao.filter(x => x.tipo === 'diferente').slice(0, 400);
+  $('tab-corrigir').innerHTML = linhasTab.map(x => `<tr>
+      <td>${esc(x.parcela.cliente)}</td><td>${esc((x.linha.hist || '').slice(0, 60))}</td>
+      <td>${esc(x.parcela.data_vencimento || '')}</td><td class="num">${formatBRL(x.parcela.valor || 0)}</td>
+      <td>${esc(x.atual || '—')}</td><td><b>${esc(x.novo)}</b></td></tr>`).join('') ||
+    '<tr><td colspan="6" class="vazio">Nada a corrigir 🎉</td></tr>';
+  $('tab-corrigir-mais').textContent = c.diferente > 400 ? `Mostrando 400 de ${c.diferente}. O relatório completo (CSV) tem todas.` : '';
+
+  $('tab-sempar').innerHTML = r.semPar.slice(0, 100).map(l => `<tr>
+      <td>${l.linha}</td><td>${esc(l.razao)}</td><td>${esc((l.hist || '').slice(0, 50))}</td>
+      <td>${esc(l.venc || '')}</td><td class="num">${formatBRL(l.valor || 0)}</td><td>${esc(l.vendedor)}</td></tr>`).join('') ||
+    '<tr><td colspan="6" class="vazio">Todas as linhas casaram.</td></tr>';
+
+  const obs = r.pares.filter(x => /vendedor/i.test(x.linha.hist));
+  $('obs-vendedor').style.display = obs.length ? '' : 'none';
+  $('tab-obs').innerHTML = obs.slice(0, 50).map(x => `<tr><td>${x.linha.linha}</td><td>${esc(x.parcela.cliente)}</td>
+      <td>${esc(x.linha.hist.slice(0, 90))}</td><td>${esc(x.linha.vendedor)}</td></tr>`).join('');
+
+  $('btn-aplicar').disabled = planoCorrecao.length === 0;
+}
+
+function baixarCsv(nome, linhas) {
+  const csv = linhas.map(r => r.map(c => {
+    const s = String(c == null ? '' : c);
+    return /[",\n;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  }).join(';')).join('\n');
+  const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = nome;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  URL.revokeObjectURL(a.href);
+}
+function baixarRelatorio() {
+  if (!resultado) return;
+  const linhas = [['tipo', 'cliente', 'historico', 'vencimento', 'valor', 'vendedor_atual', 'vendedor_planilha', 'linha_planilha']];
+  planoCorrecao.forEach(x => linhas.push([x.tipo, x.parcela.cliente, x.linha.hist, x.parcela.data_vencimento, x.parcela.valor, x.atual, x.novo, x.linha.linha]));
+  resultado.semPar.forEach(l => linhas.push(['sem_parcela', l.razao, l.hist, l.venc, l.valor, '', l.vendedor, l.linha]));
+  resultado.ambiguas.forEach(a => linhas.push(['duvidoso', a.linha.razao, a.linha.hist, a.linha.venc, a.linha.valor, '', a.linha.vendedor, a.linha.linha]));
+  baixarCsv(`correcao-vendedores-previa-${hojeISO()}.csv`, linhas);
+}
+
+async function aplicar() {
+  const gravarProtegidas = $('chk-proteger').checked;
+  const cadastrarFaltam = $('chk-cadastrar').checked;
+  let alvo = planoCorrecao.filter(x => x.tipo === 'diferente' || (gravarProtegidas && x.tipo === 'protegida'));
+  const semCad = alvo.filter(x => !vendCadastrados.has(x.novo));
+  if (semCad.length && !cadastrarFaltam) {
+    alvo = alvo.filter(x => vendCadastrados.has(x.novo));
+    toast(`${semCad.length} parcela(s) ficam de fora porque o vendedor não está cadastrado`, '');
+  }
+  if (!alvo.length) { toast('Nada para aplicar', 'err'); return; }
+  const nDif = alvo.filter(x => x.tipo === 'diferente').length;
+  if (!confirm(`Vou gravar o vendedor em ${alvo.length} parcela(s):\n\n• ${nDif} com vendedor DIFERENTE (serão corrigidas)\n• ${alvo.length - nDif} só para proteger (vendedor já certo, passa a ficar gravado)\n\nAntes disso baixo uma cópia de segurança. Confirma?`)) return;
+  const btn = $('btn-aplicar');
+  btn.disabled = true;
+  try {
+    // 1) cópia de segurança do que existe hoje
+    baixarCsv(`backup-vendedores-antes-${hojeISO()}.csv`,
+      [['id', 'cliente', 'historico', 'vencimento', 'vendedor_gravado', 'vendedor_efetivo']]
+        .concat(alvo.map(x => [x.parcela.id, x.parcela.cliente, x.parcela.historico, x.parcela.data_vencimento, x.parcela.vendedor || '', x.atual || ''])));
+    // 2) cadastra vendedores que faltam
+    if (cadastrarFaltam) {
+      for (const n of [...new Set(alvo.map(x => x.novo))].filter(n => !vendCadastrados.has(n))) {
+        await salvarVendedor(n);
+        vendCadastrados.add(n);
+      }
+    }
+    // 3) grava
+    const lote = 'L' + Date.now();
+    await aplicarVendedoresLote(alvo.map(x => ({ id: x.parcela.id, novo: x.novo, antes: x.parcela.vendedor || null })), lote);
+    localStorage.setItem('ultimo_lote_vendedores', JSON.stringify({ lote, qtd: alvo.length, quando: new Date().toISOString() }));
+    toast(`✓ ${alvo.length} parcela(s) atualizadas (lote ${lote})`, 'ok grande');
+    $('estado').innerHTML = `✓ Pronto: ${alvo.length} parcelas gravadas. Se algo ficou errado, use "Desfazer a última correção".`;
+    atualizarBotaoDesfazer();
+    $('previa').style.display = 'none';
+  } catch (e) {
+    console.error(e);
+    toast('Erro: ' + e.message, 'err');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function atualizarBotaoDesfazer() {
+  let u = null;
+  try { u = JSON.parse(localStorage.getItem('ultimo_lote_vendedores') || 'null'); } catch (e) { /* sem lote */ }
+  $('desfazer-box').style.display = u ? '' : 'none';
+  if (u) $('desfazer-info').textContent = `Última correção: ${u.qtd} parcelas, em ${new Date(u.quando).toLocaleString('pt-BR')}`;
+}
+async function desfazer() {
+  let u = null;
+  try { u = JSON.parse(localStorage.getItem('ultimo_lote_vendedores') || 'null'); } catch (e) { /* nada */ }
+  if (!u) return;
+  if (!confirm(`Desfazer a correção de ${u.qtd} parcelas?\nCada parcela volta ao vendedor que tinha antes.`)) return;
+  try {
+    const n = await desfazerLoteVendedores(u.lote);
+    localStorage.removeItem('ultimo_lote_vendedores');
+    toast(`✓ ${n} parcela(s) voltaram ao que eram antes`, 'ok');
+    atualizarBotaoDesfazer();
+  } catch (e) {
+    toast('Erro ao desfazer: ' + e.message, 'err');
+  }
+}
+
+if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded', init);
