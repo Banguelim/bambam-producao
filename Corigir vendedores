@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BAMBAM · Corrigir vendedores</title>
+<link rel="stylesheet" href="css/base.css">
+<link rel="stylesheet" href="css/forms.css">
+<style>
+  .bloco { background: var(--surface-1); border: 0.5px solid var(--border); border-radius: 8px; padding: 14px 16px; margin-bottom: 12px; }
+  .bloco h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: .5px; color: var(--text-muted); }
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 10px; }
+  .cartao { background: var(--surface-2); border: 0.5px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .cartao .k { font-size: 10px; color: var(--text-secondary); text-transform: uppercase; letter-spacing: .4px; font-weight: 700; }
+  .cartao .v { font-size: 22px; font-weight: 900; margin-top: 4px; color: var(--text-primary); }
+  .cartao .v.warn { color: var(--warning); } .cartao .v.ok { color: var(--success); } .cartao .v.danger { color: var(--text-danger); }
+  .aviso { font-size: 12px; color: var(--text-secondary); margin: 6px 0; }
+  .chip { display: inline-block; padding: 3px 9px; margin: 2px 4px 2px 0; border-radius: 999px; font-size: 11px; font-weight: 700; background: var(--surface-2); border: 0.5px solid var(--border); }
+  .chip.falta { color: var(--warning); border-color: var(--warning); }
+  .tab { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .tab th { text-align: left; font-size: 10px; text-transform: uppercase; color: var(--text-secondary); padding: 6px; border-bottom: 0.5px solid var(--border); }
+  .tab td { padding: 6px; border-bottom: 0.5px dashed var(--border); }
+  .tab td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .rolagem { max-height: 340px; overflow: auto; }
+  .vazio { text-align: center; color: var(--text-muted); padding: 16px; }
+  .opcao { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; margin: 6px 0; }
+  .opcao input { margin-top: 3px; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <span class="logo">BAMBAM <b>BABY</b></span>
+    <nav class="nav">
+      <a href="index.html">Painel</a>
+      <a href="novo-corte.html">Novo corte</a>
+      <a href="designacao.html">Designação</a>
+      <a href="retorno.html">Retorno</a>
+      <a href="pagamento.html">Pagamento</a>
+      <a href="arremate.html">Arremate</a>
+      <a href="estoque.html">Estoque</a>
+      <a href="cadastros.html">Cadastros</a>
+      <a href="relatorios.html">Relatórios</a>
+      <a href="pedido.html">Pedidos</a>
+      <a href="pedido-novo.html">Pedido Novo</a>
+      <a href="vendas-cadastros.html">Clientes</a>
+      <a href="contas-receber.html" class="ativo">Financeiro</a>
+    </nav>
+    <div class="user">
+      <span id="user-email">—</span>
+      <button class="logout" onclick="logout()">sair</button>
+    </div>
+  </div>
+
+  <div class="wrap">
+    <h1 style="margin-bottom:4px">Corrigir vendedores pela planilha</h1>
+    <div class="aviso" style="margin-bottom:12px">A planilha de Excel é a fonte certa. A ferramenta compara com o Financeiro, mostra o que vai mudar e <b>só grava depois que você confirmar</b>. <a href="contas-receber.html">← voltar ao Financeiro</a></div>
+
+    <div class="bloco">
+      <h2>1. Planilha</h2>
+      <input type="file" id="f-planilha" accept=".xlsx,.xls,.csv">
+      <div class="aviso" id="info-arquivo">Escolha o arquivo Excel (colunas: RAZÃO SOCIAL, DATA VIC., VALOR, CNPJ/CPF, VENDEDOR, Histórico do documento).</div>
+    </div>
+
+    <div class="bloco">
+      <h2>2. Comparar com o Financeiro</h2>
+      <button class="btn btn-primary" id="btn-comparar" disabled>🔎 Comparar (só leitura)</button>
+      <span class="aviso" id="estado"></span>
+    </div>
+
+    <div id="previa" style="display:none">
+      <div class="bloco">
+        <h2>3. Prévia — nada foi gravado ainda</h2>
+        <div id="resumo"></div>
+        <div class="aviso" id="vendedores-planilha"></div>
+        <div class="aviso" id="cad-faltam" style="display:none;color:var(--warning)">Vendedores da planilha que ainda não estão cadastrados: <b id="cad-faltam-txt"></b></div>
+      </div>
+
+      <div class="bloco">
+        <h2>Parcelas que serão corrigidas (vendedor diferente)</h2>
+        <div class="rolagem"><table class="tab"><thead><tr><th>Cliente</th><th>Histórico</th><th>Venc.</th><th>Valor</th><th>Hoje</th><th>Planilha</th></tr></thead><tbody id="tab-corrigir"></tbody></table></div>
+        <div class="aviso" id="tab-corrigir-mais"></div>
+      </div>
+
+      <div class="bloco" id="obs-vendedor" style="display:none">
+        <h2>Atenção: observação cita vendedor (confira a planilha)</h2>
+        <div class="rolagem"><table class="tab"><thead><tr><th>Linha</th><th>Cliente</th><th>Observação</th><th>Vendedor na coluna</th></tr></thead><tbody id="tab-obs"></tbody></table></div>
+      </div>
+
+      <div class="bloco">
+        <h2>Linhas da planilha sem parcela correspondente (nenhuma é alterada)</h2>
+        <div class="rolagem"><table class="tab"><thead><tr><th>Linha</th><th>Cliente</th><th>Histórico</th><th>Venc.</th><th>Valor</th><th>Vendedor</th></tr></thead><tbody id="tab-sempar"></tbody></table></div>
+      </div>
+
+      <div class="bloco">
+        <h2>4. Aplicar</h2>
+        <label class="opcao"><input type="checkbox" id="chk-proteger" checked><span>Gravar o vendedor também nas parcelas que já estão certas mas ainda não têm vendedor gravado. <i>(Assim, mudar o vendedor de um cliente no futuro nunca mais altera o passado.)</i></span></label>
+        <label class="opcao"><input type="checkbox" id="chk-cadastrar" checked><span>Cadastrar automaticamente os vendedores da planilha que ainda não existem no cadastro.</span></label>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+          <button class="btn btn-secondary" id="btn-relatorio">⬇ Baixar relatório completo (CSV)</button>
+          <button class="btn btn-primary" id="btn-aplicar" disabled>✓ Aplicar correções</button>
+        </div>
+        <div class="aviso">Antes de gravar, o sistema baixa um arquivo de segurança com a situação de hoje.</div>
+      </div>
+    </div>
+
+    <div class="bloco" id="desfazer-box" style="display:none">
+      <h2>Desfazer</h2>
+      <div class="aviso" id="desfazer-info"></div>
+      <button class="btn btn-secondary" id="btn-desfazer" style="color:var(--text-danger);border-color:var(--text-danger)">↺ Desfazer a última correção</button>
+    </div>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
+  <script src="js/firebase-config.js"></script>
+  <script src="js/acesso.js"></script>
+  <script src="js/auth.js"></script>
+  <script src="js/utils.js"></script>
+  <script src="js/db.js"></script>
+  <script src="js/db-vendas.js"></script>
+  <script src="js/corrigir-vendedores.js"></script>
+</body>
+</html>
