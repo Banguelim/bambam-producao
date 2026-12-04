@@ -174,6 +174,9 @@
         { nome: 'documento + valor',
           ks: s => { const d = docKey(s.documento); return d ? d + '|' + vo(s) : ''; },
           kr: r => r.doc ? r.doc + '|' + vr(r) : '' },
+        { nome: 'documento + CNPJ (valor ou data diferente)',
+          ks: s => { const d = docKey(s.documento), c = cnpjDoSys(s); return d && c ? d + '|' + c : ''; },
+          kr: r => r.doc && r.cnpj ? r.doc + '|' + r.cnpj : '' },
         { nome: 'CNPJ + valor com juros + vencimento',
           ks: s => { const c = cnpjDoSys(s); return c && s.data_vencimento ? c + '|' + centavos(s.valor) + '|' + s.data_vencimento : ''; },
           kr: r => r.cnpj && r.venc ? r.cnpj + '|' + vr(r) + '|' + r.venc : '' },
@@ -287,6 +290,15 @@
       const minimo = Math.ceil(rows.length * 0.95);
       log(`Parcelas da planilha achadas no sistema: ${par.size} de ${rows.length}`, par.size >= minimo ? 'ok' : 'err');
       porPasse.forEach(x => log(`  · por ${x.nome}: ${x.n}`));
+      const difValor = [];
+      par.forEach((si, ri) => {
+        const s = sys[si], r = rows[ri];
+        const vs = s.valor_original != null ? s.valor_original : s.valor;
+        if (centavos(vs) !== centavos(r.valor) && centavos(s.valor) !== centavos(r.valor)) difValor.push({ r, s });
+      });
+      log(`Casadas com VALOR diferente entre planilha e sistema: ${difValor.length}`, difValor.length ? 'aviso' : 'ok');
+      difValor.slice(0, 12).forEach(({ r, s }) =>
+        log(`  · doc ${r.doc || '-'} · vence ${r.venc} · planilha ${brl(r.valor)} × sistema ${brl(s.valor)} · ${s.cliente}`));
       log(`Vendedor que vai mudar: ${p.mudVend.length} parcela(s)`);
       Object.entries(p.trocas).sort((a, b) => b[1] - a[1]).slice(0, 25).forEach(([k, n]) => log(`  · ${k}: ${n}`));
       log(`Cliente vazio que vira VENDAS AQUI: ${p.clienteVazio.length} parcela(s)`);
