@@ -42,6 +42,7 @@
 
   <div class="wrap" style="max-width:800px">
     <h1>Atualizar Contas a Receber</h1>
+    <div style="font-size:12px;color:#fcd34d;margin:-6px 0 10px">versão 5 · 04/12/2026 · com busca por CNPJ e documento</div>
     <p style="color:var(--text-secondary);font-size:13px;margin-bottom:16px">
       A planilha <code>RECEBER_corrigido.xlsm</code> (2.301 parcelas) já está dentro desta página.
       Esta página mexe <b>somente</b> nas parcelas de contas a receber e no total "pago" do Financeiro.
@@ -321,6 +322,26 @@
           log(`  planilha: ${r.cliente || '(sem razão)'} · cnpj ${r.cnpj || '(vazio)'} · ${brl(r.valor)} · vence ${r.venc} · doc ${r.doc || '-'} · ${r.status}`);
           if (!doMesmo.length) log('     sistema: nenhuma parcela livre com esse CNPJ');
           doMesmo.slice(0, 3).forEach(s => log(`     sistema: ${s.cliente} · ${brl(s.valor)} · vence ${s.data_vencimento} · ${s.status} · doc ${s.documento || '-'}`));
+        }
+        // Busca completa pelo cliente (todas as datas) para ver se a parcela existe com outra data
+        log('');
+        log('Busca completa por cliente (todas as datas) em alguns casos sem par:');
+        const salto = Math.max(1, Math.floor(listaPlanilhaSemPar.length / 7));
+        let feitos = 0;
+        for (let k = 0; k < listaPlanilhaSemPar.length && feitos < 6; k += salto) {
+          const r = listaPlanilhaSemPar[k];
+          if (!r.cnpj) continue;
+          feitos++;
+          const id = r.cnpj.length <= 11 ? r.cnpj.padStart(11, '0') : r.cnpj.padStart(14, '0');
+          const consultas = [colContasReceber().where('cliente_id', '==', id).get()];
+          consultas.push(colContasReceber().where('cliente_id', '==', Number(id)).get());
+          const achados = new Map();
+          for (const sn of await Promise.all(consultas)) sn.docs.forEach(d => achados.set(d.id, d.data()));
+          log(`  ${r.cliente || '(sem razão)'} (${id}) · planilha ${brl(r.valor)} vence ${r.venc} · doc ${r.doc || '-'}: ${achados.size} parcela(s) desse cliente no sistema (todas as datas)`);
+          [...achados.values()]
+            .sort((a, b) => diasEntre(a.data_vencimento, r.venc) - diasEntre(b.data_vencimento, r.venc))
+            .slice(0, 4)
+            .forEach(c => log(`     ${brl(c.valor)} · vence ${c.data_vencimento} · ${c.status} · pago em ${c.data_pagamento || '-'} · doc ${c.documento || '-'}`));
         }
       }
       log(`Sistema (vencimento 2024+) SEM par na planilha: ${listaSistemaSemPar.length} (são as mais recentes; ficam como estão)`);
