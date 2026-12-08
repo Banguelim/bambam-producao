@@ -1,749 +1,212 @@
-// Tela de Retorno — costureira volta com peças
+// Retorno — "Reimprimir nota" (só notas que ainda NÃO deram entrada de retorno).
 //
-// CORREÇÃO 19/08/2026: defeito registrado NO RETORNO desconta do valor a pagar.
-// Regra: se a nota ainda está aberta, valor_nota = (total_saida − defeitos) × preço.
-// Se já foi paga (parcial ou total), grava o defeito mas NÃO mexe no valor —
-// a costureira já recebeu, o defeito posterior fica pra estatística.
+// NÃO substitui nada do retorno.js: precisa ser carregado DEPOIS dele no retorno.html.
+// Usa a lista de notas que a tela Retorno já carrega (todasNotasCache) — não faz leitura
+// nova no Firebase para buscar.
+(function () {
+  'use strict';
 
-let todasNotasAbertas = [];  // cache das notas em aberto
-let notasFinalizadas = [];    // notas com retorno 100% completo
-let notaAtual = null;         // nota selecionada
+  // ---------- visual ----------
+  const css = `
+    .reimp-box { background: var(--surface-2); border: 0.5px solid var(--border); border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; }
+    .reimp-box .reimp-linha { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .reimp-box .reimp-res { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+    .reimp-box .reimp-vazio { color: var(--text-muted); font-size: 12px; padding: 4px 2px; }
+    .reimp-item { display: flex; align-items: center; gap: 10px; padding: 7px 10px; background: var(--surface-1); border: 0.5px solid var(--border); border-radius: 5px; font-size: 12px; }
+    .reimp-item .num { font-weight: 800; color: var(--text-accent); font-size: 13px; min-width: 55px; }
+    .reimp-item .cost { font-weight: 700; color: var(--text-primary); min-width: 100px; }
+    .reimp-item .det { flex: 1; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .reimp-item .val { font-weight: 700; color: var(--success); min-width: 85px; text-align: right; }
+    .reimp-item .tag-aguarda { color: var(--warning); font-weight: 700; font-size: 10px; text-transform: uppercase; letter-spacing: 0.3px; }
+    .reimp-item .btn-imp-mini { padding: 4px 9px; border-radius: 4px; font-size: 10px; font-weight: 700; cursor: pointer; border: 0.5px solid var(--border); background: none; color: var(--text-secondary); }
+    .reimp-item .btn-imp-mini:hover { color: var(--text-primary); border-color: var(--border-accent); }
 
-async function init() {
-  await protegerRota();
-  document.getElementById('p-data-chegada').value = hojeISO();
-
-  try {
-    const cs = await listarCostureiras();
-    const dl1 = document.getElementById('costureiras-list');
-    const dl2 = document.getElementById('trocar-cost-list');
-    cs.forEach(c => {
-      const opt1 = document.createElement('option');
-      opt1.value = c.nome;
-      dl1.appendChild(opt1);
-      const opt2 = document.createElement('option');
-      opt2.value = c.nome;
-      dl2.appendChild(opt2);
-    });
-  } catch (e) { console.warn('Costureiras não carregadas:', e); }
-
-  await carregarNotasAbertas();
-
-  document.getElementById('filtro-cost').addEventListener('input', onFiltroChange);
-  document.getElementById('filtro-lote').addEventListener('input', onFiltroChange);
-  // NOVO 10/09/2026 — lembra o último filtro de costureira/lote nessa tela
-  // (só filtra o que já foi carregado, não busca nada novo — seguro reaplicar sozinho).
-  lembrarCampo(document.getElementById('filtro-cost'), 'retorno_filtro_cost', onFiltroChange);
-  lembrarCampo(document.getElementById('filtro-lote'), 'retorno_filtro_lote', onFiltroChange);
-  document.getElementById('x-cost').addEventListener('click', () => limparCampo('filtro-cost'));
-  document.getElementById('x-lote').addEventListener('click', () => limparCampo('filtro-lote'));
-
-  document.getElementById('btn-fechar').addEventListener('click', fecharPainel);
-  document.getElementById('btn-registrar').addEventListener('click', registrarChegada);
-  document.getElementById('btn-trocar').addEventListener('click', abrirModalTrocar);
-  document.getElementById('btn-devolver').addEventListener('click', devolverParaDesignacao);
-  document.getElementById('btn-confirmar-troca').addEventListener('click', confirmarTroca);
-  document.getElementById('trocar-cost-nova').addEventListener('input', atualizarBtnTroca);
-  document.getElementById('trocar-cost-nova').addEventListener('change', atualizarBtnTroca);
-  document.getElementById('btn-confirmar-defeito').addEventListener('click', confirmarDefeito);
-
-  document.getElementById('grade').addEventListener('click', (e) => {
-    const btn = e.target.closest('.btn-defeito');
-    if (!btn) return;
-    abrirModalDefeito(btn.dataset.tam, parseInt(btn.dataset.max));
-  });
-}
-
-// NOVO 28/09/2026 — a coleção inteira de notas só é lida quando a tela abre.
-// Depois de registrar chegada/defeito/troca/finalizar/devolver, relê SÓ a
-// nota que mudou (1 leitura em vez de centenas) — antes cada ação relia
-// todas as notas e ajudava a estourar a cota diária do Firestore.
-let todasNotasCache = null;
-
-async function carregarNotasAbertas(numeroAlterado) {
-  const chips = document.getElementById('chips-notas');
-  chips.innerHTML = '<span style="color:var(--text-muted);font-size:12px">carregando...</span>';
-  try {
-    if (numeroAlterado && todasNotasCache) {
-      const doc = await colNotas().doc(String(numeroAlterado)).get();
-      todasNotasCache = todasNotasCache.filter(n => n.id !== doc.id);
-      if (doc.exists) todasNotasCache.push({ id: doc.id, ...doc.data() });
-    } else {
-      const snap = await colNotas().get();
-      todasNotasCache = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    .imp-modal { position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.85); display: none; align-items: center; justify-content: center; z-index: 2000; padding: 20px; }
+    .imp-modal.visivel { display: flex; }
+    .imp-caixa { background: white; color: #000; border-radius: 10px; padding: 18px 22px; max-width: 620px; width: 100%; max-height: 92vh; overflow-y: auto; box-shadow: 0 20px 60px rgba(0,0,0,0.6); font-family: 'Courier New', ui-monospace, monospace; }
+    .imp-caixa .imp-num { font-size: 12px; font-weight: 700; color: #444; text-align: right; margin-bottom: 6px; }
+    .imp-caixa table { width: 100%; border-collapse: collapse; font-size: 11px; }
+    .imp-caixa table td, .imp-caixa table th { border: 1px solid #000; padding: 4px 6px; text-align: center; vertical-align: middle; }
+    .imp-caixa table th { font-weight: 700; font-size: 10px; letter-spacing: 0.5px; background: white; }
+    .imp-caixa table .tam-cel { font-weight: 700; font-size: 22px; }
+    .imp-caixa table .esq { text-align: left; }
+    .imp-caixa table .cores-linha { text-align: left; padding: 5px 6px; font-size: 11px; font-weight: 600; }
+    .imp-caixa table .rot-chegada { text-align: left; font-weight: 700; letter-spacing: 0.5px; font-size: 11px; padding: 4px 6px; }
+    .imp-caixa table .row-vazio td { height: 28px; }
+    .imp-caixa table .destaque { font-weight: 700; font-size: 13px; }
+    .imp-caixa .imp-botoes { display: flex; gap: 10px; justify-content: flex-end; margin-top: 14px; padding-top: 10px; border-top: 1px solid #ddd; }
+    .imp-caixa .imp-btn { padding: 9px 20px; border: none; border-radius: 6px; cursor: pointer; font-weight: 700; font-size: 13px; }
+    .imp-caixa .imp-btn.preto { background: #000; color: white; }
+    .imp-caixa .imp-btn.preto:hover { background: #333; }
+    .imp-caixa .imp-btn.cinza { background: #888; color: white; }
+    @media print {
+      body * { visibility: hidden; }
+      .imp-modal, .imp-modal * { visibility: visible; }
+      .imp-modal { position: absolute; background: white; padding: 0; display: block !important; top: 0; left: 0; right: 0; }
+      .imp-caixa { box-shadow: none; padding: 6mm 8mm; max-height: none; overflow: visible; max-width: 100%; }
+      .imp-botoes { display: none !important; }
+      @page { margin: 8mm; }
     }
-    const todas = [...todasNotasCache];
-    todas.sort((a, b) => (b.data_saida || '').localeCompare(a.data_saida || ''));
+  `;
+  const st = document.createElement('style');
+  st.textContent = css;
+  document.head.appendChild(st);
 
-    todasNotasAbertas = todas.filter(n => {
-      if (n.retorno_finalizado) return false;
-      const chegou = calcularTotalChegou(n);
-      return chegou < (n.total_saida || 0);
-    });
+  // ---------- caixa de busca (entra logo abaixo dos filtros de costureira/lote) ----------
+  const box = document.createElement('div');
+  box.className = 'reimp-box';
+  box.innerHTML = `
+    <div class="reimp-linha">
+      <label class="lbl" style="margin:0;white-space:nowrap">🖨️ Reimprimir nota <span style="color:var(--text-muted);font-weight:500;text-transform:none">(só as que ainda não deram entrada de retorno)</span></label>
+      <input id="busca-reimprimir" placeholder="nº da nota, lote ou nome da costureira" style="flex:1;min-width:220px;padding:8px 10px;font-size:13px">
+      <button class="btn btn-secondary" id="btn-buscar-reimprimir" style="padding:8px 16px">🔎 Buscar</button>
+    </div>
+    <div class="reimp-res" id="resultado-reimprimir"></div>
+  `;
+  const filtros = document.querySelector('.busca-cruzada');
+  if (filtros && filtros.parentNode) filtros.parentNode.insertBefore(box, filtros.nextSibling);
+  else document.querySelector('.wrap').appendChild(box);
 
-    notasFinalizadas = todas.filter(n => {
-      if (n.retorno_finalizado) return true;
-      const chegou = calcularTotalChegou(n);
-      return chegou >= (n.total_saida || 0) && chegou > 0;
-    });
+  // ---------- busca (usa as notas que a tela já carregou) ----------
+  const semRetorno = n => !n.retorno_finalizado && calcularTotalChegou(n) === 0;
 
-    const dlLotes = document.getElementById('lotes-list');
-    dlLotes.innerHTML = '';
-    const lotesUnicos = new Set();
-    todasNotasAbertas.forEach(n => lotesUnicos.add(`${n.lote}/${n.ref}`));
-    [...lotesUnicos].sort().forEach(l => {
-      const opt = document.createElement('option');
-      opt.value = l;
-      dlLotes.appendChild(opt);
-    });
-
-    renderChips();
-    renderFinalizadas();
-  } catch (e) {
-    console.error('[retorno] ERRO:', e);
-    chips.innerHTML = `<span style="color:var(--text-danger);font-size:12px">Erro: ${e.message}</span>`;
-    toast('Erro ao carregar: ' + e.message, 'err');
+  function resumoTamanhos(n) {
+    const porTam = {};
+    TAMS.forEach(t => porTam[t] = 0);
+    (n.itens || []).forEach(i => { porTam[i.tam] = (porTam[i.tam] || 0) + i.qtd; });
+    return TAMS.filter(t => porTam[t]).map(t => `${t}${porTam[t]}`).join(' ');
   }
-}
 
-function limparCampo(id) {
-  document.getElementById(id).value = '';
-  document.getElementById(id.replace('filtro-', 'x-')).classList.remove('visivel');
-  onFiltroChange();
-}
+  function bate(n, termo, num4) {
+    return (num4 && n.numero === num4) ||
+      (n.lote || '').toUpperCase() === termo ||
+      `${n.lote}/${n.ref}`.toUpperCase().includes(termo) ||
+      (n.costureira || '').toUpperCase().includes(termo);
+  }
 
-function onFiltroChange() {
-  const c = document.getElementById('filtro-cost').value.trim().toUpperCase();
-  const l = document.getElementById('filtro-lote').value.trim().toUpperCase();
-  document.getElementById('x-cost').classList.toggle('visivel', !!c);
-  document.getElementById('x-lote').classList.toggle('visivel', !!l);
-  renderChips();
-  renderFinalizadas();
-}
+  function buscar() {
+    const termoOrig = document.getElementById('busca-reimprimir').value.trim();
+    const res = document.getElementById('resultado-reimprimir');
+    if (!termoOrig) { res.innerHTML = ''; return; }
+    if (!todasNotasCache) { res.innerHTML = '<div class="reimp-vazio">Ainda carregando as notas... tente de novo em alguns segundos.</div>'; return; }
 
-function renderChips() {
-  const c = document.getElementById('filtro-cost').value.trim().toUpperCase();
-  const l = document.getElementById('filtro-lote').value.trim().toUpperCase();
-  const chips = document.getElementById('chips-notas');
-  chips.innerHTML = '';
+    const termo = termoOrig.toUpperCase();
+    const num4 = /^\d+$/.test(termoOrig) ? termoOrig.padStart(4, '0') : null;
+    const todasQueBatem = todasNotasCache.filter(n => bate(n, termo, num4));
+    const achadas = todasQueBatem.filter(semRetorno);
+    const jaRetornaram = todasQueBatem.length - achadas.length;
 
-  let filtradas = todasNotasAbertas;
-  if (c) filtradas = filtradas.filter(n => (n.costureira || '').toUpperCase().includes(c));
-  if (l) filtradas = filtradas.filter(n => `${n.lote}/${n.ref}`.toUpperCase().includes(l));
+    achadas.sort((a, b) => (b.numero || '').localeCompare(a.numero || ''));
+    res.innerHTML = '';
 
-  document.getElementById('contador-chips').textContent = `(${filtradas.length})`;
-
-  if (filtradas.length === 0) {
-    if (todasNotasAbertas.length === 0) {
-      document.getElementById('estado-vazio').style.display = 'block';
-      chips.style.display = 'none';
+    if (!achadas.length) {
+      res.innerHTML = `<div class="reimp-vazio">Nenhuma nota sem retorno encontrada com "${termoOrig}"` +
+        (jaRetornaram ? ` — mas existem ${jaRetornaram} nota(s) com esse termo que já deram entrada de retorno (essas não são mais reimpressas).` : '. Confere a digitação (nº da nota, lote ou nome da costureira).') +
+        '</div>';
       return;
     }
-    chips.innerHTML = '<span style="color:var(--text-muted);font-size:12px">Nenhuma nota encontrada com esse filtro</span>';
-    return;
-  }
-  document.getElementById('estado-vazio').style.display = 'none';
-  chips.style.display = 'flex';
 
-  filtradas.forEach(n => {
-    const totalChegou = calcularTotalChegou(n);
-    const isParcial = totalChegou > 0 && totalChegou < n.total_saida;
-    // NOVO 17/09/2026 — sinaliza quando a nota já tem pagamento registrado
-    // mas a chegada ainda não foi batida (comum quando se paga adiantado,
-    // antes das peças voltarem). Sem isso a pessoa não reconhece que essa
-    // é a mesma nota já paga e acaba gerando outra na Designação por engano.
-    // Não faz consulta nova — status/pagamentos já vêm carregados aqui.
-    const jaPaga = n.status === 'paga_total' || n.status === 'paga_parcial';
-    const chip = document.createElement('div');
-    chip.className = 'chip-nota';
-    chip.innerHTML = `
-      <span class="dot ${isParcial ? 'parcial' : ''}"></span>
-      <span>${n.lote}/${n.ref}</span>
-      <span class="meta">${n.costureira} · ${n.total_saida}pç · #${n.numero}${jaPaga ? ' · <b style="color:var(--success)">💰 já paga</b>' : ''}</span>
-    `;
-    chip.addEventListener('click', () => abrirNota(n));
-    chips.appendChild(chip);
-  });
-}
-
-function renderFinalizadas() {
-  const bloco = document.getElementById('bloco-finalizadas');
-  const lista = document.getElementById('lista-finalizadas');
-  const contador = document.getElementById('contador-finalizadas');
-
-  if (!bloco) return;
-
-  const c = document.getElementById('filtro-cost').value.trim().toUpperCase();
-  const l = document.getElementById('filtro-lote').value.trim().toUpperCase();
-  let filtradas = notasFinalizadas;
-  if (c) filtradas = filtradas.filter(n => (n.costureira || '').toUpperCase().includes(c));
-  if (l) filtradas = filtradas.filter(n => `${n.lote}/${n.ref}`.toUpperCase().includes(l));
-
-  if (filtradas.length === 0) {
-    bloco.style.display = 'none';
-    return;
-  }
-
-  bloco.style.display = 'block';
-  contador.textContent = `(${filtradas.length})`;
-  lista.innerHTML = '';
-
-  filtradas.forEach(n => {
-    const totalChegou = calcularTotalChegou(n);
-    const item = document.createElement('div');
-    item.className = 'nota-finalizada';
-    item.innerHTML = `
-      <span class="dot" style="background:var(--success)"></span>
-      <span style="font-weight:800">${n.lote}/${n.ref}</span>
-      <span style="color:var(--text-secondary);font-size:11px">${n.costureira} · ${totalChegou}/${n.total_saida}pç · #${n.numero}</span>
-      <button class="btn-reabilitar" data-num="${n.numero}">↺ reabilitar</button>
-    `;
-    item.querySelector('.btn-reabilitar').addEventListener('click', async (e) => {
-      e.stopPropagation();
-      if (!confirm(`Reabilitar a nota #${n.numero}? Ela vai voltar pra lista de ativas.`)) return;
-      try {
-        await atualizarNota(n.numero, { retorno_finalizado: false });
-        toast(`Nota #${n.numero} reabilitada`, 'ok');
-        await carregarNotasAbertas(n.numero);
-      } catch (err) {
-        toast('Erro: ' + err.message, 'err');
-      }
+    achadas.slice(0, 40).forEach(n => {
+      const refsTxt = (n.refs_completa && n.refs_completa.length ? n.refs_completa : [n.ref]).filter(Boolean).join(' + ');
+      const item = document.createElement('div');
+      item.className = 'reimp-item';
+      item.innerHTML = `
+        <span class="num">#${n.numero}</span>
+        <span class="cost">${n.costureira || '?'}</span>
+        <span class="det">lote ${n.lote || '—'} · ref ${refsTxt || '—'} · ${resumoTamanhos(n)} · ${n.total_saida || 0}pç · ${formatDataBR(n.data_saida)}</span>
+        ${n.impressa === false ? '<span class="tag-aguarda">aguardando impressão</span>' : ''}
+        <span class="val">${formatBRL(n.valor_nota || 0)}</span>
+        <button class="btn-imp-mini">🖨 imprimir</button>
+      `;
+      item.querySelector('button').addEventListener('click', () => abrirNotaParaImprimir(n));
+      res.appendChild(item);
     });
-    item.addEventListener('click', (e) => {
-      if (e.target.classList.contains('btn-reabilitar')) return;
-      abrirNota(n);
-    });
-    lista.appendChild(item);
-  });
-}
-
-function calcularTotalChegou(n) {
-  const c1 = n.chegada_1?.qtds || {};
-  const c2 = n.chegada_2?.qtds || {};
-  let t = 0;
-  TAMS.forEach(tam => {
-    t += (c1[tam] || 0) + (c2[tam] || 0);
-  });
-  return t;
-}
-
-function calcularSaidasPorTam(n) {
-  const porTam = { RN: 0, P: 0, M: 0, G: 0, GG: 0 };
-  (n.itens || []).forEach(i => {
-    porTam[i.tam] = (porTam[i.tam] || 0) + i.qtd;
-  });
-  return porTam;
-}
-
-function calcularChegouPorTam(n) {
-  const c1 = n.chegada_1?.qtds || {};
-  const c2 = n.chegada_2?.qtds || {};
-  const porTam = { RN: 0, P: 0, M: 0, G: 0, GG: 0 };
-  TAMS.forEach(tam => {
-    porTam[tam] = (c1[tam] || 0) + (c2[tam] || 0);
-  });
-  return porTam;
-}
-
-function coresEnviadasPorTam(n) {
-  const mapa = { RN: [], P: [], M: [], G: [], GG: [] };
-  (n.itens || []).forEach(i => {
-    mapa[i.tam].push({ cor: i.cor, qtd: i.qtd });
-  });
-  return mapa;
-}
-
-function abrirNota(n) {
-  notaAtual = n;
-  document.getElementById('painel-nota').classList.add('visivel');
-  document.getElementById('p-lote').textContent = n.lote;
-  document.getElementById('p-ref').textContent = n.ref;
-  document.getElementById('p-cost').textContent = n.costureira || '?';
-  document.getElementById('p-num').textContent = `#${n.numero}`;
-  document.getElementById('p-total').textContent = n.total_saida;
-  document.getElementById('p-data').textContent = formatDataBR(n.data_saida);
-  document.getElementById('p-valor').textContent = formatBRL(n.valor_nota || 0);
-
-  const chegou1 = Object.values(n.chegada_1?.qtds || {}).reduce((a, v) => a + v, 0);
-  const chegou2 = Object.values(n.chegada_2?.qtds || {}).reduce((a, v) => a + v, 0);
-  if (chegou1 > 0 && chegou2 === 0) {
-    document.querySelector('input[name="qual-chegada"][value="2"]').checked = true;
-  } else {
-    document.querySelector('input[name="qual-chegada"][value="1"]').checked = true;
+    if (achadas.length > 40) {
+      const mais = document.createElement('div');
+      mais.className = 'reimp-vazio';
+      mais.textContent = `Mostrando 40 de ${achadas.length} — digite o nº da nota ou o lote para achar uma específica.`;
+      res.appendChild(mais);
+    }
+    if (jaRetornaram) {
+      const info = document.createElement('div');
+      info.className = 'reimp-vazio';
+      info.textContent = `(${jaRetornaram} nota(s) com esse termo já deram entrada de retorno e não aparecem aqui.)`;
+      res.appendChild(info);
+    }
   }
+  document.getElementById('btn-buscar-reimprimir').addEventListener('click', buscar);
+  document.getElementById('busca-reimprimir').addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); buscar(); }
+  });
 
-  renderizarGrade();
-  document.getElementById('painel-nota').scrollIntoView({ behavior: 'smooth', block: 'start' });
-}
+  // ---------- modal da nota (mesmo desenho da Designação) ----------
+  function abrirNotaParaImprimir(n) {
+    const qtds = {};
+    TAMS.forEach(t => qtds[t] = 0);
+    (n.itens || []).forEach(i => { qtds[i.tam] = (qtds[i.tam] || 0) + i.qtd; });
+    const coresTxt = [...new Set((n.itens || []).map(i => i.cor))].join(', ');
+    const refsTxt = (n.refs_completa && n.refs_completa.length ? n.refs_completa : [n.ref]).filter(Boolean).join(' + ') || '—';
 
-function renderizarGrade() {
-  const grade = document.getElementById('grade');
-  grade.innerHTML = '';
-  const saidas = calcularSaidasPorTam(notaAtual);
-  const chegou = calcularChegouPorTam(notaAtual);
-  const cores = coresEnviadasPorTam(notaAtual);
-
-  TAMS.forEach(tam => {
-    const saiu = saidas[tam] || 0;
-    const jaChegou = chegou[tam] || 0;
-    const pendente = saiu - jaChegou;
-
-    const col = document.createElement('div');
-    col.className = 'col';
-    col.dataset.tam = tam;
-    col.dataset.saiu = saiu;
-    col.dataset.jaChegou = jaChegou;
-    col.dataset.pendente = pendente;
-
-    const coresTxt = (cores[tam] || []).map(c => `${c.cor} ${c.qtd}`).join(', ') || '—';
-
-    col.innerHTML = `
-      <div class="col-h">
-        <span>${tam}</span>
-        <span class="pendente">
-          pendente <b>${pendente}</b>
-          ${pendente > 0 ? `<button class="btn-defeito" data-tam="${tam}" data-max="${pendente}" title="Registrar defeito neste tamanho">⚠ defeito</button>` : ''}
-        </span>
-      </div>
-      <div class="entrada-chegada">
-        <input type="number" class="chegou-input" placeholder="0" min="0" max="${pendente}" value="0" ${pendente === 0 ? 'disabled' : ''}>
-        <button class="btn-tudo" ${pendente === 0 ? 'disabled' : ''}>TUDO ${pendente}</button>
-      </div>
-      <div class="cores-enviadas"><b>enviado:</b> ${coresTxt}</div>
-      <div class="subtot-col">
-        <div class="cell saiu"><span>saída</span><b>${saiu}</b></div>
-        <div class="cell chegou"><span>já veio</span><b>${jaChegou}</b></div>
-        <div class="cell fora"><span>fora</span><b>${pendente}</b></div>
+    let modal = document.getElementById('imp-modal');
+    if (!modal) {
+      modal = document.createElement('div');
+      modal.id = 'imp-modal';
+      modal.className = 'imp-modal';
+      document.body.appendChild(modal);
+    }
+    modal.innerHTML = `
+      <div class="imp-caixa">
+        <div class="imp-num">Nota #${n.numero}</div>
+        <table>
+          <tbody>
+            <tr><th>RN</th><th>P</th><th>M</th><th>G</th><th>GG</th><th>TOTAL</th></tr>
+            <tr class="destaque">
+              <td class="tam-cel">${qtds.RN}</td><td class="tam-cel">${qtds.P}</td><td class="tam-cel">${qtds.M}</td>
+              <td class="tam-cel">${qtds.G}</td><td class="tam-cel">${qtds.GG}</td><td class="tam-cel">${n.total_saida || 0}</td>
+            </tr>
+            <tr><td colspan="6" class="cores-linha">${coresTxt}</td></tr>
+            <tr>
+              <td class="esq"><b>${formatDataBR(n.data_saida)}</b></td>
+              <td colspan="2" class="esq">Lote <b style="font-size:22px;letter-spacing:1px">${n.lote || '—'}</b></td>
+              <td class="esq">Ref <b style="font-size:22px">${refsTxt}</b></td>
+              <td colspan="2" class="esq">Preço <b>${formatBRL(n.preco_peca || 0)}</b></td>
+            </tr>
+            <tr>
+              <td colspan="4" class="esq"><b style="font-size:22px;letter-spacing:0.5px">${n.costureira || '?'}</b></td>
+              <td colspan="2" class="esq">Total <b style="font-size:14px">${formatBRL(n.valor_nota || 0)}</b></td>
+            </tr>
+            <tr><td colspan="6" class="rot-chegada">1ª CHEGADA — data ___/___/________</td></tr>
+            <tr><th>RN</th><th>P</th><th>M</th><th>G</th><th>GG</th><th>TOTAL</th></tr>
+            <tr class="row-vazio"><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+            <tr><td colspan="6" class="rot-chegada">2ª CHEGADA — data ___/___/________</td></tr>
+            <tr><th>RN</th><th>P</th><th>M</th><th>G</th><th>GG</th><th>TOTAL</th></tr>
+            <tr class="row-vazio"><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+          </tbody>
+        </table>
+        <div class="imp-botoes">
+          <span id="imp-aviso" style="margin-right:auto;font-size:11px;color:#0a7a3d;font-family:-apple-system,Segoe UI,Roboto,sans-serif;align-self:center"></span>
+          <button class="imp-btn cinza" id="imp-fechar">Fechar</button>
+          <button class="imp-btn preto" id="imp-imprimir">🖨 Imprimir</button>
+        </div>
       </div>
     `;
+    modal.classList.add('visivel');
 
-    const input = col.querySelector('.chegou-input');
-    const btnTudo = col.querySelector('.btn-tudo');
-
-    input.addEventListener('input', () => {
-      let v = parseInt(input.value) || 0;
-      if (v > pendente) v = pendente;
-      if (v < 0) v = 0;
-      if (String(v) !== input.value) input.value = String(v);
-      atualizarEstadoColuna(col, v);
-      recalcTotal();
-    });
-    input.addEventListener('focus', () => input.select());
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === 'Tab') {
-        e.preventDefault();
-        const inputs = [...document.querySelectorAll('.chegou-input')];
-        const idx = inputs.indexOf(input);
-        for (let i = idx + 1; i < inputs.length; i++) {
-          if (!inputs[i].disabled) {
-            inputs[i].focus();
-            return;
-          }
+    document.getElementById('imp-fechar').addEventListener('click', () => modal.classList.remove('visivel'));
+    document.getElementById('imp-imprimir').addEventListener('click', async () => {
+      window.print();
+      // Nota que estava "aguardando impressão" passa a impressa
+      if (n.impressa === false) {
+        try {
+          await atualizarNota(n.numero, { impressa: true, impressa_em: firebase.firestore.FieldValue.serverTimestamp() });
+          n.impressa = true;
+          document.getElementById('imp-aviso').textContent = '✓ Nota marcada como impressa.';
+          buscar();
+        } catch (e) {
+          console.error(e);
+          toast('Imprimiu, mas não consegui marcar a nota como impressa: ' + e.message, 'err');
         }
-        document.getElementById('btn-registrar').focus();
       }
     });
-
-    btnTudo.addEventListener('click', () => {
-      const v = parseInt(input.value) || 0;
-      const novo = v >= pendente ? 0 : pendente;
-      input.value = String(novo);
-      atualizarEstadoColuna(col, novo);
-      recalcTotal();
-    });
-
-    grade.appendChild(col);
-  });
-
-  recalcTotal();
-}
-
-function atualizarEstadoColuna(col, chegou) {
-  const pendente = parseInt(col.dataset.pendente);
-  col.classList.remove('completo', 'parcial');
-  if (chegou > 0) {
-    if (chegou === pendente) col.classList.add('completo');
-    else col.classList.add('parcial');
   }
-  const btn = col.querySelector('.btn-tudo');
-  if (btn) btn.textContent = chegou >= pendente ? 'LIMPAR' : `TUDO ${pendente}`;
-}
-
-function recalcTotal() {
-  let total = 0, fora = 0;
-  TAMS.forEach(tam => {
-    const col = document.querySelector(`.col[data-tam="${tam}"]`);
-    if (!col) return;
-    const v = parseInt(col.querySelector('.chegou-input').value) || 0;
-    total += v;
-    fora += (parseInt(col.dataset.pendente) || 0) - v;
-    document.querySelector(`.ct[data-ct="${tam}"] b`).textContent = v;
-  });
-  document.getElementById('lbl-chegando').textContent = total;
-  const foraLbl = document.getElementById('lbl-fora');
-  if (total === 0) foraLbl.textContent = '';
-  else if (fora > 0) foraLbl.textContent = `(ainda ficam ${fora} peças fora com a costureira)`;
-  else foraLbl.innerHTML = '<span style="color:var(--success)">✓ nota completa após esta chegada</span>';
-}
-
-function fecharPainel() {
-  document.getElementById('painel-nota').classList.remove('visivel');
-  notaAtual = null;
-}
-
-function calcularTotalCheguoComQtds(nota, novaChegada, campoCampo) {
-  const c1 = campoCampo === 'chegada_1' ? novaChegada.qtds : (nota.chegada_1?.qtds || {});
-  const c2 = campoCampo === 'chegada_2' ? novaChegada.qtds : (nota.chegada_2?.qtds || {});
-  const por = {};
-  TAMS.forEach(t => por[t] = (c1[t] || 0) + (c2[t] || 0));
-  return por;
-}
-
-async function registrarChegada() {
-  if (!notaAtual) return;
-  const btn = document.getElementById('btn-registrar');
-  btn.disabled = true;
-
-  const qualChegada = document.querySelector('input[name="qual-chegada"]:checked').value;
-  const dataChegada = document.getElementById('p-data-chegada').value;
-
-  if (!dataChegada) {
-    toast('Preencha a data da chegada', 'err');
-    btn.disabled = false;
-    return;
-  }
-
-  const qtds = {};
-  let total = 0;
-  TAMS.forEach(tam => {
-    const col = document.querySelector(`.col[data-tam="${tam}"]`);
-    if (!col) return;
-    const v = parseInt(col.querySelector('.chegou-input').value) || 0;
-    if (v > 0) {
-      qtds[tam] = v;
-      total += v;
-    }
-  });
-
-  if (total === 0) {
-    toast('Marque ao menos uma peça pra registrar', 'err');
-    btn.disabled = false;
-    return;
-  }
-
-  try {
-    const chegadaCampo = qualChegada === '1' ? 'chegada_1' : 'chegada_2';
-    const chegadaExistente = notaAtual[chegadaCampo] || { data: '', qtds: {} };
-    const novasQtds = { ...(chegadaExistente.qtds || {}) };
-    Object.entries(qtds).forEach(([tam, v]) => {
-      novasQtds[tam] = (novasQtds[tam] || 0) + v;
-    });
-
-    const novaChegada = {
-      data: dataChegada,
-      qtds: novasQtds
-    };
-
-    await atualizarNota(notaAtual.numero, { [chegadaCampo]: novaChegada });
-    const chegouAtual = calcularTotalCheguoComQtds(notaAtual, novaChegada, chegadaCampo);
-    const totalChegouAgora = Object.values(chegouAtual).reduce((a, v) => a + v, 0);
-    const ficouCompleto = totalChegouAgora >= (notaAtual.total_saida || 0);
-
-    if (ficouCompleto) {
-      await atualizarNota(notaAtual.numero, { retorno_finalizado: true });
-      toast(`✓ ${total} peças registradas — retorno completo! Nota #${notaAtual.numero} finalizada.`, 'ok');
-    } else {
-      toast(`✓ ${total} peças registradas na ${qualChegada}ª chegada da nota #${notaAtual.numero}`, 'ok');
-    }
-
-    const numAlterado = notaAtual.numero;
-    setTimeout(async () => {
-      await carregarNotasAbertas(numAlterado);
-      fecharPainel();
-      btn.disabled = false;
-    }, 1200);
-  } catch (e) {
-    console.error('Erro ao registrar:', e);
-    toast('Erro: ' + e.message, 'err');
-    btn.disabled = false;
-  }
-}
-
-// ==== TROCAR COSTUREIRA ====
-function abrirModalTrocar() {
-  if (!notaAtual) return;
-  document.getElementById('trocar-cost-atual').textContent = notaAtual.costureira || '?';
-  const inputCost = document.getElementById('trocar-cost-nova');
-  inputCost.value = '';
-  document.getElementById('trocar-preco').value = '';
-  document.getElementById('modal-trocar').classList.add('visivel');
-  atualizarBtnTroca();
-  setTimeout(() => inputCost.focus(), 100);
-}
-
-function atualizarBtnTroca() {
-  const nova = document.getElementById('trocar-cost-nova').value.trim().toUpperCase();
-  const btn = document.getElementById('btn-confirmar-troca');
-  if (!nova) {
-    btn.disabled = true;
-    btn.textContent = '✓ Trocar';
-    return;
-  }
-  if (nova === notaAtual.costureira) {
-    btn.disabled = true;
-    btn.textContent = '⚠ Mesma costureira';
-    return;
-  }
-  btn.disabled = false;
-  btn.textContent = `✓ Trocar pra ${nova}`;
-}
-
-async function confirmarTroca() {
-  const novaCost = document.getElementById('trocar-cost-nova').value.trim().toUpperCase();
-  let novoPreco = parseFloat(document.getElementById('trocar-preco').value);
-
-  if (!novaCost) return;
-  if (novaCost === notaAtual.costureira) return;
-
-  const btn = document.getElementById('btn-confirmar-troca');
-  btn.disabled = true;
-  btn.textContent = '⏳ Trocando...';
-
-  try {
-    if (!novoPreco || novoPreco <= 0) {
-      novoPreco = await precoDe(notaAtual.ref, novaCost);
-      if (!novoPreco || novoPreco <= 0) {
-        toast(`${novaCost} não tem preço cadastrado pra ref ${notaAtual.ref}. Digite o preço.`, 'err');
-        atualizarBtnTroca();
-        return;
-      }
-    } else {
-      await salvarPreco(notaAtual.ref, novaCost, novoPreco);
-    }
-
-    const novoValor = notaAtual.total_saida * novoPreco;
-    await atualizarNota(notaAtual.numero, {
-      costureira: novaCost,
-      preco_peca: novoPreco,
-      valor_nota: novoValor
-    });
-
-    toast(`✓ Nota #${notaAtual.numero} transferida pra ${novaCost}`, 'ok');
-    document.getElementById('modal-trocar').classList.remove('visivel');
-
-    const numAlterado = notaAtual.numero;
-    setTimeout(async () => {
-      await carregarNotasAbertas(numAlterado);
-      fecharPainel();
-    }, 1200);
-  } catch (e) {
-    console.error('Erro na troca:', e);
-    toast('Erro: ' + e.message, 'err');
-    atualizarBtnTroca();
-  }
-}
-
-// ==== DEFEITO ====
-// Cores válidas pra um tamanho são só as que realmente saíram nesse lote/nota
-// (notaAtual.itens) — não dá pra registrar defeito numa cor que não foi
-// enviada pra essa costureira nesse lote (era texto livre antes, deixava
-// digitar qualquer coisa).
-function coresValidasParaDefeito(tam) {
-  const coresDoTam = new Set();
-  (notaAtual?.itens || []).forEach(i => {
-    if (i.tam === tam) coresDoTam.add(i.cor);
-  });
-  return coresDoTam;
-}
-
-function abrirModalDefeito(tam, pendente) {
-  document.getElementById('def-tam').textContent = tam;
-  document.getElementById('def-pendente').textContent = pendente;
-  document.getElementById('def-qtd').value = '';
-  document.getElementById('def-qtd').max = pendente;
-
-  const coresDoTam = coresValidasParaDefeito(tam);
-  const dl = document.getElementById('def-cores-list');
-  dl.innerHTML = '';
-  coresDoTam.forEach(cor => {
-    const opt = document.createElement('option');
-    opt.value = cor;
-    dl.appendChild(opt);
-  });
-
-  const corInput = document.getElementById('def-cor');
-  const lbl = document.getElementById('def-cor-lbl');
-  if (coresDoTam.size === 1) {
-    // Só uma cor nesse lote/tamanho — já vem preenchida, nem precisa escolher
-    corInput.value = [...coresDoTam][0];
-    lbl.textContent = 'Cor';
-  } else {
-    corInput.value = '';
-    lbl.textContent = coresDoTam.size === 0 ? 'Cor (opcional)' : 'Cor (escolha uma da lista)';
-  }
-
-  document.getElementById('modal-defeito').classList.add('visivel');
-  setTimeout(() => document.getElementById('def-qtd').focus(), 100);
-}
-
-async function confirmarDefeito() {
-  const tam = document.getElementById('def-tam').textContent;
-  const qtd = parseInt(document.getElementById('def-qtd').value);
-  const corDigitada = document.getElementById('def-cor').value.trim().toUpperCase();
-  const pendente = parseInt(document.getElementById('def-pendente').textContent);
-
-  if (!qtd || qtd <= 0) { toast('Digite a quantidade com defeito', 'err'); return; }
-  if (qtd > pendente) { toast(`Máximo é ${pendente} peças pendentes`, 'err'); return; }
-
-  // Não permite entrada de defeito em cor que não está nesse lote/tamanho —
-  // só passa reto quando a nota não tem cor discriminada por item (lote
-  // antigo importado sem essa informação), mantendo o comportamento antigo.
-  const coresDoTam = coresValidasParaDefeito(tam);
-  let cor;
-  if (coresDoTam.size === 0) {
-    cor = corDigitada || 'GERAL';
-  } else if (!corDigitada) {
-    toast(coresDoTam.size === 1
-      ? `Confirma a cor ${[...coresDoTam][0]}`
-      : `Escolha a cor (esse lote tem mais de uma cor no ${tam}: ${[...coresDoTam].join(', ')})`, 'err');
-    return;
-  } else if (!coresDoTam.has(corDigitada)) {
-    toast(`A cor "${corDigitada}" não está nesse lote — cores válidas no ${tam}: ${[...coresDoTam].join(', ')}`, 'err');
-    return;
-  } else {
-    cor = corDigitada;
-  }
-
-  const btn = document.getElementById('btn-confirmar-defeito');
-  btn.disabled = true;
-
-  try {
-    // 1) Atualiza o mapa de defeitos (por tam_cor) somando ao existente
-    const defeitosExistentes = { ...(notaAtual.defeitos || {}) };
-    const chave = `${tam}_${cor}`;
-    defeitosExistentes[chave] = (defeitosExistentes[chave] || 0) + qtd;
-
-    // 2) Total de defeitos registrados NO RETORNO desta nota (recalcula do zero)
-    const totalDefeitos = Object.values(defeitosExistentes).reduce((a, v) => a + (Number(v) || 0), 0);
-
-    // 3) Registra na chegada_1 pra fechar o pendente (peça defeituosa
-    //    "chegou", só que ruim)
-    const chegadaCampo = 'chegada_1';
-    const chegadaExistente = notaAtual[chegadaCampo] || { data: '', qtds: {} };
-    const novasQtds = { ...(chegadaExistente.qtds || {}) };
-    novasQtds[tam] = (novasQtds[tam] || 0) + qtd;
-
-    // 4) CORREÇÃO 19/08/2026 — recalcula valor_nota se a nota ainda não foi paga
-    const status = notaAtual.status || 'aberta';
-    const jaFoiPaga = status === 'paga_total' || status === 'paga_parcial';
-    const totalSaida = Number(notaAtual.total_saida) || 0;
-    const precoPeca = Number(notaAtual.preco_peca) || 0;
-
-    const updates = {
-      defeitos: defeitosExistentes,
-      defeito_retorno_total: totalDefeitos,
-      [chegadaCampo]: { data: chegadaExistente.data || hojeISO(), qtds: novasQtds }
-    };
-
-    let msgExtra = '';
-    if (!jaFoiPaga && precoPeca > 0) {
-      // Peças a pagar = tudo que saiu MENOS os defeitos registrados no retorno
-      const novoValor = Math.max(0, (totalSaida - totalDefeitos) * precoPeca);
-      updates.valor_nota = novoValor;
-      const desconto = qtd * precoPeca;
-      msgExtra = ` · desconto ${formatBRL(desconto)} no pagamento (novo total: ${formatBRL(novoValor)})`;
-    } else if (jaFoiPaga) {
-      // NOVO 15/09/2026 — defeito lançado numa nota que JÁ tinha pagamento.
-      // O valor pago fica como está (a costureira já recebeu), mas o STATUS
-      // precisa ser reavaliado: o defeito reduz quantas peças eram esperadas,
-      // então um pagamento que antes era "parcial" pode ter passado a cobrir
-      // o total. Sem isso a nota ficava presa em "Notas em aberto" pra
-      // sempre, mesmo já totalmente quitada (nada mais a pagar).
-      const pagamentosAtuais = notaAtual.pagamentos || [];
-      const pecasPagasTotal = pagamentosAtuais.reduce((a, p) => a + (p.pecas || 0), 0);
-      const pecasEsperadasComDefeito = Math.max(0, totalSaida - totalDefeitos);
-      if (status !== 'paga_total' && pecasEsperadasComDefeito > 0 && pecasPagasTotal >= pecasEsperadasComDefeito) {
-        updates.status = 'paga_total';
-        msgExtra = ` · ✓ com o defeito descontado, o pagamento já cobre o total — nota marcada como paga`;
-      } else {
-        msgExtra = ` · ⚠ nota já paga, valor NÃO atualizado`;
-      }
-    }
-
-    await atualizarNota(notaAtual.numero, updates);
-
-    toast(`✓ ${qtd} peça${qtd>1?'s':''} com defeito no ${tam}${msgExtra}`, 'ok');
-    document.getElementById('modal-defeito').classList.remove('visivel');
-
-    const numAlterado = notaAtual.numero;
-    setTimeout(async () => {
-      await carregarNotasAbertas(numAlterado);
-      fecharPainel();
-      btn.disabled = false;
-    }, 1500);
-  } catch (e) {
-    console.error('Erro registrando defeito:', e);
-    toast('Erro: ' + e.message, 'err');
-    btn.disabled = false;
-  }
-}
-
-// ==== FINALIZAR RETORNO ====
-async function finalizarRetorno() {
-  if (!notaAtual) return;
-  const totalChegou = calcularTotalChegou(notaAtual);
-  const totalSaida = notaAtual.total_saida || 0;
-  const falta = totalSaida - totalChegou;
-
-  let msg = `Finalizar o retorno da nota #${notaAtual.numero}?
-
-Ela vai sair da lista de ativas e ficar disponível só pra consulta.`;
-  if (falta > 0) {
-    msg += `
-
-⚠ Ainda faltam ${falta} peças chegar. Confirma mesmo assim?`;
-  }
-  if (!confirm(msg)) return;
-
-  try {
-    await atualizarNota(notaAtual.numero, { retorno_finalizado: true });
-    toast(`✓ Retorno da nota #${notaAtual.numero} finalizado`, 'ok');
-    const numAlterado = notaAtual.numero;
-    setTimeout(async () => {
-      await carregarNotasAbertas(numAlterado);
-      fecharPainel();
-    }, 1000);
-  } catch (e) {
-    toast('Erro: ' + e.message, 'err');
-  }
-}
-
-// ==== DEVOLVER PRA DESIGNAÇÃO ====
-async function devolverParaDesignacao() {
-  if (!notaAtual) return;
-
-  const totalChegou = calcularTotalChegou(notaAtual);
-  let msg = `Devolver a nota #${notaAtual.numero} pra designação?\n\nA nota vai ser cancelada e as peças voltam pro corte pra serem designadas de novo.`;
-  if (totalChegou > 0) {
-    msg += `\n\n⚠ ATENÇÃO: já foram registradas ${totalChegou} peças chegando dessa nota. Se cancelar, esses registros de chegada também somem.`;
-  }
-  if (!confirm(msg)) return;
-
-  try {
-    await deletarNota(notaAtual.numero);
-    if (notaAtual.corte_id) {
-      await colCortes().doc(notaAtual.corte_id).update({ status: 'designado_parcial' });
-    }
-    toast(`Nota #${notaAtual.numero} cancelada — peças liberadas pra redesignar`, 'ok');
-    const numAlterado = notaAtual.numero;
-    setTimeout(async () => {
-      await carregarNotasAbertas(numAlterado);
-      fecharPainel();
-    }, 1200);
-  } catch (e) {
-    console.error('Erro devolvendo:', e);
-    toast('Erro: ' + e.message, 'err');
-  }
-}
-
-document.addEventListener('DOMContentLoaded', init);
+})();
