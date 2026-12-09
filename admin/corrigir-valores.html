@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<title>BAMBAM · Corrigir valores lançados</title>
+<link rel="stylesheet" href="../css/base.css">
+<link rel="stylesheet" href="../css/forms.css">
+<style>
+  .step { background: var(--surface-1); border: 0.5px solid var(--border); border-radius: 8px; padding: 14px 16px; margin-bottom: 10px; }
+  .step h3 { margin-bottom: 6px; }
+  .step .info { font-size: 12px; color: var(--text-secondary); margin-bottom: 10px; line-height: 1.5; }
+  .step .info b { color: var(--text-primary); }
+  .step button { margin-right: 8px; margin-top: 6px; }
+  .log { background: #000; color: #6ee7b7; padding: 10px; border-radius: 6px; font-family: ui-monospace, monospace; font-size: 11px; max-height: 420px; overflow-y: auto; margin-top: 10px; white-space: pre-wrap; }
+  .log .err { color: #fca5a5; } .log .ok { color: #a7f3d0; } .log .aviso { color: #fcd34d; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <span class="logo">BAMBAM <b>BABY</b> · Admin</span>
+    <nav class="nav"><a href="../index.html">← voltar ao painel</a></nav>
+  </div>
+
+  <div class="wrap" style="max-width:800px">
+    <h1>Corrigir valores das parcelas lançadas</h1>
+    <div style="font-size:12px;color:#fcd34d;margin:-6px 0 10px">versão 1 · 04/12/2026 · conserta o campo "valor" das parcelas lançadas em 04/12</div>
+    <p style="color:var(--text-secondary);font-size:13px;margin-bottom:16px">
+      Algumas parcelas quitadas lançadas pela atualização ficaram com o campo <b>valor</b> errado
+      (um número inteiro enorme). O <b>valor pago</b> delas está certo. Esta página troca o <b>valor</b> pelo <b>valor pago</b>,
+      <b>só</b> nas parcelas lançadas pela atualização de 04/12/2026. Não mexe em mais nada.
+    </p>
+
+    <div class="step">
+      <h3>1. Só conferir (não grava nada)</h3>
+      <div class="info">Lê as parcelas lançadas pela atualização (umas 800 leituras) e mostra quais estão com o valor errado.</div>
+      <button class="btn btn-primary" onclick="rodar(this, conferir)">Só conferir</button>
+    </div>
+
+    <div class="step" style="border-color:var(--text-danger)">
+      <h3>2. Corrigir</h3>
+      <div class="info">Troca o valor pelo valor pago nas parcelas mostradas no passo 1. O valor antigo fica guardado em cada parcela (campo <b>valor_errado_da_planilha</b>).</div>
+      <button class="btn btn-primary" id="btn-corrigir" disabled style="background:var(--text-danger)" onclick="rodar(this, corrigir)">Corrigir valores</button>
+    </div>
+
+    <div id="log" class="log">Aguardando...</div>
+  </div>
+
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
+  <script src="../js/firebase-config.js"></script>
+  <script src="../js/auth.js"></script>
+  <script src="../js/utils.js"></script>
+  <script src="../js/db.js"></script>
+  <script src="../js/db-vendas.js"></script>
+  <script>
+    const MARCA = '2026-12-04';   // campo lancado_em gravado pela atualização
+    const logEl = document.getElementById('log');
+    function log(msg, tipo = '') {
+      const p = document.createElement('div');
+      p.textContent = msg;
+      if (tipo) p.classList.add(tipo);
+      logEl.appendChild(p);
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    const brl = v => Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+    let ocupado = false, candidatas = [];
+    async function rodar(btn, fn) {
+      if (ocupado) { log('⏳ Já tem uma etapa rodando — espera terminar', 'err'); return; }
+      ocupado = true; btn.disabled = true;
+      const t0 = btn.textContent; btn.textContent = '⏳ rodando...';
+      try { await fn(); }
+      catch (e) {
+        console.error(e);
+        let msg = e.message || String(e);
+        if (e.code === 'resource-exhausted' || /quota/i.test(msg)) msg += ' — o limite grátis do Firebase de hoje acabou. Tente amanhã.';
+        log('✗ Erro: ' + msg, 'err');
+      } finally {
+        ocupado = false; btn.textContent = t0; btn.disabled = false;
+        document.getElementById('btn-corrigir').disabled = !candidatas.length;
+      }
+    }
+
+    async function conferir() {
+      candidatas = [];
+      log('Lendo as parcelas lançadas pela atualização de 04/12/2026...');
+      const snap = await colContasReceber().where('lancado_em', '==', MARCA).get();
+      const docs = snap.docs.map(d => ({ _ref: d.ref, _id: d.id, ...d.data() }));
+      log(`  ${docs.length} parcelas lançadas pela atualização`);
+      if (!docs.length) { log('✓ Não há parcelas lançadas por ela. Nada a corrigir.', 'ok'); return; }
+
+      const vistos = new Set(); let repetidas = 0;
+      docs.forEach(c => {
+        const k = [c.cliente_id, c.data_vencimento, c.valor_pago, c.documento].join('|');
+        if (vistos.has(k)) repetidas++; else vistos.add(k);
+      });
+      log(`  parcelas repetidas entre elas: ${repetidas}`, repetidas ? 'err' : 'ok');
+
+      candidatas = docs.filter(c => c.status === 'pago' && c.valor_pago != null &&
+        Number.isInteger(c.valor) && c.valor >= 10000 && c.valor > 1.5 * c.valor_pago);
+      log('');
+      log(`Com o campo valor errado (vão ser corrigidas): ${candidatas.length}`, candidatas.length ? 'aviso' : 'ok');
+      candidatas.forEach(c => log(`  · doc ${c.documento || '-'} · ${c.cliente} · venc ${c.data_vencimento} · valor ${brl(c.valor)} → ${brl(c.valor_pago)}`));
+      const outras = docs.filter(c => !candidatas.includes(c) && c.valor >= 20000);
+      if (outras.length) {
+        log(`⚠ Valores altos que NÃO vou mexer (confira): ${outras.length}`, 'aviso');
+        outras.forEach(c => log(`  · doc ${c.documento || '-'} · ${c.cliente} · venc ${c.data_vencimento} · valor ${brl(c.valor)} · pago ${brl(c.valor_pago)}`));
+      }
+      log('');
+      log(candidatas.length ? '✓ Conferência pronta. Se está certo, use o passo 2.' : '✓ Conferência pronta. Não há valores errados nas lançadas.', 'ok');
+    }
+
+    async function corrigir() {
+      if (!candidatas.length) throw new Error('Faça o passo 1 antes.');
+      if (!confirm(`Trocar o valor pelo valor pago em ${candidatas.length} parcela(s)?\n\nSó o campo valor muda; o valor antigo fica guardado.`)) { log('Cancelado — nada foi gravado.'); return; }
+      for (let i = 0; i < candidatas.length; i += 400) {
+        const batch = db.batch();
+        candidatas.slice(i, i + 400).forEach(c => batch.update(c._ref, { valor: c.valor_pago, valor_errado_da_planilha: c.valor }));
+        await batch.commit();
+        log(`  ${Math.min(i + 400, candidatas.length)}/${candidatas.length}`);
+      }
+      log(`✓ ${candidatas.length} parcela(s) corrigida(s). Atualize o Financeiro (F5).`, 'ok');
+      candidatas = [];
+    }
+
+    protegerRota().then(() => log('Pronto. Comece pelo "Só conferir".'));
+  </script>
+</body>
+</html>
