@@ -42,7 +42,7 @@
 
   <div class="wrap" style="max-width:800px">
     <h1>Atualizar Contas a Receber</h1>
-    <div style="font-size:12px;color:#fcd34d;margin:-6px 0 10px">versão 8 · 09/12/2026 · planilha RECEBER_3 (2.696 parcelas)</div>
+    <div style="font-size:12px;color:#fcd34d;margin:-6px 0 10px">versão 9 · 09/12/2026 · RECEBER_3 + conserta valor errado que já está no sistema</div>
     <p style="color:var(--text-secondary);font-size:13px;margin-bottom:16px">
       A planilha <code>RECEBER_3.xlsx</code> (2.696 parcelas, já com os valores corrigidos) está dentro desta página.
       Esta página mexe <b>somente</b> nas parcelas de contas a receber e no total "pago" do Financeiro.
@@ -194,6 +194,14 @@
           ks: s => { const c = cnpjDoSys(s); return c ? c + '|' + vo(s) : ''; },
           kr: r => r.cnpj ? r.cnpj + '|' + vr(r) : '' }
       ];
+      // diferença de 1 ou 2 centavos entre planilha e sistema = arredondamento
+      const base = passes[0];
+      const tolerancia = [1, -1, 2, -2].map(d => ({
+        nome: `CNPJ + valor (${d > 0 ? '+' : ''}${d} centavo) + vencimento`,
+        ks: base.ks,
+        kr: r => r.cnpj && r.venc ? r.cnpj + '|' + (vr(r) + d) + '|' + r.venc : ''
+      }));
+      passes.splice(2, 0, ...tolerancia);
       const porPasse = [];
       for (const p of passes) {
         const idx = new Map();
@@ -355,14 +363,19 @@
       log('');
       log(`Parcelas da planilha achadas no sistema: ${par.size} de ${rows.length}`);
       porPasse.forEach(x => log(`  · por ${x.nome}: ${x.n}`));
-      const difValor = [];
+      const valorFix = [], difPequena = [];
       par.forEach((si, ri) => {
         const s = sys[si], r = rows[ri];
         const vs = s.valor_original != null ? s.valor_original : s.valor;
-        if (centavos(vs) !== centavos(r.valor) && centavos(s.valor) !== centavos(r.valor)) difValor.push({ r, s });
+        if (Math.abs(centavos(vs) - centavos(r.valor)) <= 5) return;   // até 5 centavos = arredondamento
+        if (Number.isInteger(s.valor) && s.valor >= 10000 && s.valor > 1.5 * r.valor) valorFix.push({ id: s._id, de: s.valor, para: r.valor, r, s });
+        else difPequena.push({ r, s });
       });
-      log(`Casadas com VALOR diferente entre planilha e sistema: ${difValor.length}`, difValor.length ? 'aviso' : 'ok');
-      difValor.slice(0, 12).forEach(({ r, s }) =>
+      log(`Valor ENORME errado já no sistema (vou trocar pelo valor da planilha): ${valorFix.length}`, valorFix.length ? 'aviso' : 'ok');
+      valorFix.forEach(({ r, s, de, para }) =>
+        log(`  · doc ${r.doc || '-'} · vence ${r.venc} · sistema ${brl(de)} → ${brl(para)} · ${s.cliente}`));
+      log(`Outras diferenças de valor entre planilha e sistema (NÃO mexo, confira): ${difPequena.length}`, difPequena.length ? 'aviso' : 'ok');
+      difPequena.slice(0, 15).forEach(({ r, s }) =>
         log(`  · doc ${r.doc || '-'} · vence ${r.venc} · planilha ${brl(r.valor)} × sistema ${brl(s.valor)} · ${s.cliente}`));
       log(`Vendedor que vai mudar: ${p.mudVend.length} parcela(s)`);
       Object.entries(p.trocas).sort((a, b) => b[1] - a[1]).slice(0, 25).forEach(([k, n]) => log(`  · ${k}: ${n}`));
@@ -420,12 +433,13 @@
 
       // ---- o que falta no sistema ----
       const totNF = totaisPorNF(rows);
-      const novas = [], abertasFalt = [], outrasFalt = [];
+      const novas = [], abertasFalt = [], outrasFalt = [], recentesFalt = [];
       let pagAntes = 0;
       rows.forEach((r, ri) => {
         if (par.has(ri)) return;
         if (r.status === 'QUITADO') {
           if ((r.pag || r.venc) < CORTE) { pagAntes++; return; }
+          if ((r.emissao || '') > '2026-05-31') { recentesFalt.push(r); return; }   // emitidas depois que o sistema começou: não lanço
           novas.push(r);
         } else if (r.status === 'ABERTO') abertasFalt.push(r);
         else outrasFalt.push(r);
@@ -447,6 +461,10 @@
         outrasFalt.slice(0, 10).forEach(r => log(`  · ${r.status} · ${r.cliente} · ${brl(r.valor)} · vence ${r.venc}`));
       }
       if (pagAntes) log(`Quitadas com pagamento antes de 2024 (não lanço): ${pagAntes}`);
+      if (recentesFalt.length) {
+        log(`Quitadas emitidas depois de mai/2026 que faltam no sistema (NÃO lanço, confira): ${recentesFalt.length}`, 'aviso');
+        recentesFalt.forEach(r => log(`  · ${r.cliente} · ${brl(r.valor)} · vence ${r.venc} · doc ${r.docTxt || '-'}`));
+      }
 
       // ---- trava de segurança: de 2025 em diante o sistema TEM que ter quase tudo ----
       const r25 = rows.map((r, ri) => ({ r, ri })).filter(x => x.r.venc >= '2025-01-01' && (x.r.emissao || '') <= '2026-05-31');
@@ -482,6 +500,7 @@
       const digitado = prompt(
         `RESUMO DO QUE VOU FAZER:\n\n` +
         `1) Vendedor corrigido em ${nMud} parcela(s) e VENDAS AQUI em ${nVaz}.\n` +
+        `1a) Trocar o valor enorme errado pelo valor da planilha em ${valorFix.length} parcela(s) que já estão no sistema.\n` +
         `1b) Lançar ${novas.length} parcelas QUITADAS de 2024 que faltam no sistema.\n` +
         `2) Apagar ${antigas.length} parcelas QUITADAS com pagamento antes de 2024 (com cópia antes).\n` +
         `3) Recalcular o total "pago".\n\n` +
@@ -497,6 +516,7 @@
         vendedor_alterado_em: firebase.firestore.FieldValue.serverTimestamp()
       }));
       p.clienteVazio.forEach(id => campos.set(id, { ...(campos.get(id) || {}), cliente: 'VENDAS AQUI' }));
+      valorFix.forEach(f => campos.set(f.id, { ...(campos.get(f.id) || {}), valor: f.para, valor_errado_da_planilha: f.de }));
       const ids = [...campos.keys()];
       log('');
       if (ids.length) {
