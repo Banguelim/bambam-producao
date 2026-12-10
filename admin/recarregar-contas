@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<title>BAMBAM · Recarregar Contas a Receber</title>
+<link rel="stylesheet" href="../css/base.css">
+<link rel="stylesheet" href="../css/forms.css">
+<style>
+  .step { background: var(--surface-1); border: 0.5px solid var(--border); border-radius: 8px; padding: 14px 16px; margin-bottom: 10px; }
+  .step h3 { margin-bottom: 6px; }
+  .step .info { font-size: 12px; color: var(--text-secondary); margin-bottom: 10px; line-height: 1.5; }
+  .step .info b { color: var(--text-primary); }
+  .step button { margin-right: 8px; margin-top: 6px; }
+  .campos { display: flex; gap: 14px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 6px; }
+  .campos label { display: block; font-size: 11px; color: var(--text-secondary); margin-bottom: 3px; }
+  .log { background: #000; color: #6ee7b7; padding: 10px; border-radius: 6px; font-family: ui-monospace, monospace; font-size: 11px; max-height: 460px; overflow-y: auto; margin-top: 10px; white-space: pre-wrap; }
+  .log .err { color: #fca5a5; } .log .ok { color: #a7f3d0; } .log .aviso { color: #fcd34d; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <span class="logo">BAMBAM <b>BABY</b> · Admin</span>
+    <nav class="nav"><a href="../index.html">← voltar ao painel</a></nav>
+  </div>
+
+  <div class="wrap" style="max-width:800px">
+    <h1>Recarregar Contas a Receber</h1>
+    <div style="font-size:12px;color:#fcd34d;margin:-6px 0 10px">versão 1 · 10/12/2026 · apaga até a data limite e lança a planilha no lugar</div>
+    <p style="color:var(--text-secondary);font-size:13px;margin-bottom:16px">
+      Apaga as parcelas com <b>vencimento até a data limite</b> e lança no lugar as parcelas da planilha
+      (também até a data limite). O que vence <b>depois</b> da data limite fica como está no sistema.
+      Mexe <b>somente</b> nas parcelas de contas a receber e no total "pago" do Financeiro.
+    </p>
+
+    <div class="step">
+      <h3>1. Só conferir (não grava nem apaga nada)</h3>
+      <div class="info">
+        Escolha a planilha e a data limite. A página lê a planilha e o sistema e mostra exatamente o que vai
+        acontecer, inclusive os <b>avisos</b> do que poderia se perder.
+      </div>
+      <div class="campos">
+        <div><label>Planilha (.xlsx ou .xlsm)</label><input type="file" id="arq" accept=".xlsx,.xlsm"></div>
+        <div><label>Data limite (vencimento até)</label><input type="date" id="corte" value="2026-08-31"></div>
+      </div>
+      <button class="btn btn-primary" onclick="rodar(this, conferir)">Só conferir</button>
+    </div>
+
+    <div class="step" style="border-color:var(--text-danger)">
+      <h3>2. Recarregar (grava e apaga)</h3>
+      <div class="info">
+        Faz, nesta ordem: <b>(a)</b> baixa uma cópia de tudo que vai ser apagado; <b>(b)</b> lança as parcelas da planilha;
+        <b>(c)</b> só depois apaga as antigas; <b>(d)</b> recalcula o total "pago". Se algo falhar no meio, nada se perde:
+        no máximo ficam parcelas repetidas por um tempo. <b>Apagar não pode ser desfeito</b> (só pela cópia).
+        Só funciona depois do passo 1, com a mesma planilha e a mesma data.
+      </div>
+      <button class="btn btn-primary" id="btn-recarregar" disabled style="background:var(--text-danger)" onclick="rodar(this, recarregar)">Recarregar</button>
+    </div>
+
+    <div id="log" class="log">Aguardando...</div>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
+  <script src="../js/firebase-config.js"></script>
+  <script src="../js/auth.js"></script>
+  <script src="../js/utils.js"></script>
+  <script src="../js/db.js"></script>
+  <script src="../js/db-vendas.js"></script>
+  <script>
+    const logEl = document.getElementById('log');
+    function log(msg, tipo = '') {
+      const p = document.createElement('div');
+      p.textContent = msg;
+      if (tipo) p.classList.add(tipo);
+      logEl.appendChild(p);
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    const brl = v => Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+    let ocupado = false, plano = null;
+    async function rodar(btn, fn) {
+      if (ocupado) { log('⏳ Já tem uma etapa rodando — espera terminar', 'err'); return; }
+      ocupado = true; btn.disabled = true;
+      const t0 = btn.textContent; btn.textContent = '⏳ rodando...';
+      try { await fn(); }
+      catch (e) {
+        console.error(e);
+        let msg = e.message || String(e);
+        if (e.code === 'resource-exhausted' || /quota/i.test(msg)) msg += ' — o limite grátis do Firebase de hoje acabou. Espere até amanhã e rode de novo (primeiro o passo 1, depois o 2): o que já foi feito não se repete.';
+        log('✗ Erro: ' + msg, 'err');
+      } finally {
+        ocupado = false; btn.textContent = t0; btn.disabled = false;
+        document.getElementById('btn-recarregar').disabled = !plano;
+      }
+    }
+
+    function norm(s) {
+      return String(s == null ? '' : s).normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase().replace(/\s+/g, ' ').trim();
+    }
+    const clienteKey = s => norm(s) || 'VENDAS AQUI';
+    const centavos = v => Math.round((Number(v) || 0) * 100);
+
+    const digitos = v => String(v == null ? '' : v).replace(/\D/g, '').replace(/^0+/, '');
+    const docKey = v => { const s = String(v == null ? '' : v).trim(); return /^\d+\/\d+$/.test(s) ? s.replace(/^0+/, '') : ''; };
+    function cnpjDoSys(s) {
+      let d = digitos(s.cnpj);
+      if (!d) { const id = String(s.cliente_id == null ? '' : s.cliente_id); if (/^\d{10,14}$/.test(id)) d = digitos(id); }
+      return d;
+    }
+    const diasEntre = (a, b) => { const x = Date.parse(a), y = Date.parse(b); return isNaN(x) || isNaN(y) ? 1e6 : Math.abs(x - y) / 86400000; };
+
+    // Casa cada linha da planilha com uma parcela do sistema, em "passes" do
+    // mais seguro ao mais flexível. Cada parcela do sistema só casa uma vez.
+    function casar(rows, sys) {
+      const par = new Map();      // índice da linha -> índice da parcela do sistema
+      const usados = new Set();   // índices de parcelas do sistema já casadas
+      const vo = s => centavos(s.valor_original != null ? s.valor_original : s.valor);
+      const vr = r => centavos(r.valor);
+      const passes = [
+        { nome: 'CNPJ + valor + vencimento',
+          ks: s => { const c = cnpjDoSys(s); return c && s.data_vencimento ? c + '|' + vo(s) + '|' + s.data_vencimento : ''; },
+          kr: r => r.cnpj && r.venc ? r.cnpj + '|' + vr(r) + '|' + r.venc : '' },
+        { nome: 'CNPJ + valor pago + vencimento',
+          ks: s => { const c = cnpjDoSys(s); return c && s.data_vencimento && s.valor_pago != null ? c + '|' + centavos(s.valor_pago) + '|' + s.data_vencimento : ''; },
+          kr: r => r.cnpj && r.venc && r.valPag != null ? r.cnpj + '|' + centavos(r.valPag) + '|' + r.venc : '' },
+        { nome: 'nome do cliente + valor + vencimento',
+          ks: s => s.data_vencimento ? clienteKey(s.cliente) + '|' + vo(s) + '|' + s.data_vencimento : '',
+          kr: r => r.venc ? clienteKey(r.cliente) + '|' + vr(r) + '|' + r.venc : '' },
+        { nome: 'documento + valor',
+          ks: s => { const d = docKey(s.documento); return d ? d + '|' + vo(s) : ''; },
+          kr: r => r.doc ? r.doc + '|' + vr(r) : '' },
+        { nome: 'documento + CNPJ (valor ou data diferente)',
+          ks: s => { const d = docKey(s.documento), c = cnpjDoSys(s); return d && c ? d + '|' + c : ''; },
+          kr: r => r.doc && r.cnpj ? r.doc + '|' + r.cnpj : '' },
+        { nome: 'CNPJ + valor com juros + vencimento',
+          ks: s => { const c = cnpjDoSys(s); return c && s.data_vencimento ? c + '|' + centavos(s.valor) + '|' + s.data_vencimento : ''; },
+          kr: r => r.cnpj && r.venc ? r.cnpj + '|' + vr(r) + '|' + r.venc : '' },
+        { nome: 'CNPJ + valor + vencimento antes da prorrogação',
+          ks: s => { const c = cnpjDoSys(s); return c && s.vencimento_original ? c + '|' + vo(s) + '|' + s.vencimento_original : ''; },
+          kr: r => r.cnpj && r.venc ? r.cnpj + '|' + vr(r) + '|' + r.venc : '' },
+        { nome: 'CNPJ + valor + nota (histórico)',
+          ks: s => { const c = cnpjDoSys(s), h = norm(s.historico); return c && h ? c + '|' + vo(s) + '|' + h : ''; },
+          kr: r => r.cnpj && r.historico ? r.cnpj + '|' + vr(r) + '|' + r.historico : '' },
+        { nome: 'CNPJ + valor (sem olhar a data, pega o vencimento mais próximo)',
+          ks: s => { const c = cnpjDoSys(s); return c ? c + '|' + vo(s) : ''; },
+          kr: r => r.cnpj ? r.cnpj + '|' + vr(r) : '' }
+      ];
+      // diferença de 1 ou 2 centavos entre planilha e sistema = arredondamento
+      const base = passes[0];
+      const tolerancia = [1, -1, 2, -2].map(d => ({
+        nome: `CNPJ + valor (${d > 0 ? '+' : ''}${d} centavo) + vencimento`,
+        ks: base.ks,
+        kr: r => r.cnpj && r.venc ? r.cnpj + '|' + (vr(r) + d) + '|' + r.venc : ''
+      }));
+      passes.splice(2, 0, ...tolerancia);
+      const porPasse = [];
+      for (const p of passes) {
+        const idx = new Map();
+        sys.forEach((s, i) => {
+          if (usados.has(i)) return;
+          const k = p.ks(s); if (!k) return;
+          if (!idx.has(k)) idx.set(k, []);
+          idx.get(k).push(i);
+        });
+        let n = 0;
+        rows.forEach((r, ri) => {
+          if (par.has(ri)) return;
+          const k = p.kr(r); if (!k) return;
+          const lista = idx.get(k); if (!lista || !lista.length) return;
+          // escolhe a parcela com a mesma nota; empate: vencimento mais próximo
+          let melhor = 0, menor = Infinity;
+          lista.forEach((i, pos) => {
+            const sc = (norm(sys[i].historico) === r.historico ? 0 : 1e9) + diasEntre(sys[i].data_vencimento, r.venc);
+            if (sc < menor) { menor = sc; melhor = pos; }
+          });
+          const si = lista.splice(melhor, 1)[0];
+          usados.add(si); par.set(ri, si); n++;
+        });
+        porPasse.push({ nome: p.nome, n });
+      }
+      return { par, usados, porPasse };
+    }
+
+
+
+    function paraISO(v) {
+      if (v == null || v === '') return '';
+      if (typeof v === 'number') {
+        if (!isFinite(v)) return '';
+        return new Date(Date.UTC(1899, 11, 30) + Math.floor(v) * 86400000).toISOString().slice(0, 10);
+      }
+      const s = String(v).trim();
+      let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (m) return m[1] + '-' + m[2] + '-' + m[3];
+      m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+      if (m) {
+        let a = +m[3]; if (a < 100) a += 2000; else if (a < 1000) a += 1800;   // 225 -> 2025
+        return a + '-' + String(m[2]).padStart(2, '0') + '-' + String(m[1]).padStart(2, '0');
+      }
+      return '';
+    }
+    const limpaTxt = v => String(v == null ? '' : v).replace(/_x000D_/g, ' ').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const numOuNull = v => { const n = Number(v); return v !== null && v !== '' && isFinite(n) ? n : null; };
+
+    async function lerPlanilha(file) {
+      const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+      const ws = wb.Sheets[wb.SheetNames[0]];
+      const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null, blankrows: false });
+      let h = -1;
+      for (let i = 0; i < Math.min(aoa.length, 15); i++) if ((aoa[i] || []).some(c => norm(c) === 'DATA EMIC.')) { h = i; break; }
+      if (h < 0) throw new Error('Não achei a linha de títulos (DATA EMIC.). É a planilha certa?');
+      const col = {};
+      aoa[h].forEach((c, i) => { col[norm(c)] = i; });
+      ['STATUS', 'RAZAO SOCIAL', 'DATA VIC.', 'VALOR', 'NOME', 'CNPJ/CPF'].forEach(n => {
+        if (col[n] === undefined) throw new Error('Não achei a coluna "' + n + '" na planilha.');
+      });
+      const g = (r, n) => (col[n] === undefined ? null : r[col[n]]);
+      const rows = [];
+      for (let i = h + 1; i < aoa.length; i++) {
+        const r = aoa[i]; if (!r) continue;
+        const valor = Number(g(r, 'VALOR'));
+        if (!(valor > 0)) continue;
+        let status = norm(g(r, 'STATUS')); if (status === 'PIX') status = 'QUITADO';
+        const linha = {
+          cliente: String(g(r, 'RAZAO SOCIAL') == null ? '' : g(r, 'RAZAO SOCIAL')).trim() || 'VENDAS AQUI',
+          vendedor: norm(g(r, 'NOME')),
+          venc: paraISO(g(r, 'DATA VIC.')),
+          valor, status,
+          historico: norm(g(r, 'HISTORICO DO DOCUMENTO')),
+          cnpj: digitos(g(r, 'CNPJ/CPF')),
+          doc: docKey(g(r, 'DOCUMENTO')),
+          emissao: paraISO(g(r, 'DATA EMIC.')),
+          tipo: String(g(r, 'TIPO') == null ? '' : g(r, 'TIPO')).trim(),
+          pag: paraISO(g(r, 'DATA PAG.')),
+          valPag: numOuNull(g(r, 'VAL. PAG.')),
+          cnpjTxt: String(g(r, 'CNPJ/CPF') == null ? '' : g(r, 'CNPJ/CPF')).trim(),
+          docTxt: String(g(r, 'DOCUMENTO') == null ? '' : g(r, 'DOCUMENTO')).trim(),
+          hist: limpaTxt(g(r, 'HISTORICO DO DOCUMENTO'))
+        };
+        // Coluna VALOR com número inteiro enorme (erro conhecido da planilha): vale o valor pago
+        if (linha.status === 'QUITADO' && linha.valPag != null && Number.isInteger(linha.valor) && linha.valor >= 10000 && linha.valor > 1.5 * linha.valPag) {
+          linha.valorPlanilha = linha.valor; linha.valor = linha.valPag;
+        }
+        rows.push(linha);
+      }
+      return rows;
+    }
+
+    function infoParcela(r) {
+      const m = String(r.hist || '').match(/(\d[\d\.]*)\s*-\s*parcela\s*(\d+|t)\b/i);
+      if (!m) return { nf: '', num: 1 };
+      return { nf: m[1].replace(/\./g, ''), num: /^t$/i.test(m[2]) ? 1 : parseInt(m[2], 10) };
+    }
+    const idCliente = cn => cn ? (cn.length <= 11 ? cn.padStart(11, '0') : cn.padStart(14, '0')) : null;
+    function totaisPorNF(rows) {
+      const tot = new Map();
+      rows.forEach(r => {
+        const i = infoParcela(r); if (!i.nf) return;
+        const k = r.cnpj + '|' + i.nf;
+        tot.set(k, Math.max(tot.get(k) || 1, i.num));
+      });
+      return tot;
+    }
+    function novaParcela(r, tot, etiqueta) {
+      const i = infoParcela(r);
+      const quitado = r.status === 'QUITADO';
+      return {
+        cliente: r.cliente || 'VENDAS AQUI',
+        cliente_id: idCliente(r.cnpj),
+        cnpj: r.cnpjTxt || '',
+        vendedor: r.vendedor || 'SERGIO',
+        documento: r.docTxt || '',
+        forma_original: r.tipo || '',
+        pedido_id: null,
+        parcela_num: i.num,
+        parcelas_total: Math.max(i.nf ? (tot.get(r.cnpj + '|' + i.nf) || 1) : 1, i.num),
+        valor: r.valor,
+        data_emissao: r.emissao || '',
+        data_vencimento: r.venc,
+        status: quitado ? 'pago' : 'aberto',
+        data_pagamento: quitado ? (r.pag || r.venc) : null,
+        valor_pago: quitado ? (r.valPag != null ? r.valPag : r.valor) : null,
+        historico: r.hist || '',
+        importado_de_planilha: true,
+        recarga_planilha: etiqueta
+      };
+    }
+    // Parcela criada pelo próprio sistema (pedido, junção): não é apagada nem substituída
+    const criadaPeloSistema = c => !!(c.pedido_id || (c.pedidos_agrupados && c.pedidos_agrupados.length) || (c.agrupa_ids && c.agrupa_ids.length) || c.agrupada_em);
+
+    function baixarArquivo(nome, texto, tipo) {
+      const blob = new Blob([texto], { type: tipo || 'text/plain;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob); a.download = nome;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    }
+    const contar = (lista, f) => lista.reduce((o, x) => { const k = f(x); o[k] = (o[k] || 0) + 1; return o; }, {});
+    const fmtObj = o => Object.entries(o).sort().map(([k, n]) => `${k}: ${n}`).join(' · ');
+
+    async function conferir() {
+      plano = null;
+      const f = document.getElementById('arq').files[0];
+      if (!f) throw new Error('Escolha primeiro a planilha (.xlsx ou .xlsm).');
+      const corte = document.getElementById('corte').value;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(corte)) throw new Error('Preencha a data limite.');
+
+      log('Lendo a planilha...');
+      const todas = await lerPlanilha(f);
+      const semData = todas.filter(r => !r.venc);
+      if (semData.length) throw new Error(`${semData.length} linha(s) da planilha estão sem data de vencimento válida. Corrija na planilha e tente de novo.`);
+      const corrigidas = todas.filter(r => r.valorPlanilha != null);
+      log(`  ${todas.length} parcelas na planilha · vencimento de ${todas.map(r => r.venc).sort()[0]} até ${todas.map(r => r.venc).sort().pop()}`);
+      log(`  status: ${fmtObj(contar(todas, r => r.status))}`);
+      if (corrigidas.length) log(`⚠ ${corrigidas.length} linha(s) com VALOR enorme errado na planilha foram trocadas pelo valor pago.`, 'aviso');
+
+      const ateCorte = todas.filter(r => r.venc <= corte);
+      const depois = todas.length - ateCorte.length;
+      const importaveis = ateCorte.filter(r => r.status === 'QUITADO' || r.status === 'ABERTO');
+      const outras = ateCorte.filter(r => !(r.status === 'QUITADO' || r.status === 'ABERTO'));
+      log(`  até ${corte}: ${ateCorte.length} parcelas (${importaveis.length} serão lançadas) · depois da data: ${depois} (ignoradas, ficam como estão no sistema)`);
+      if (outras.length) {
+        log(`⚠ ${outras.length} parcela(s) com outro status (ex.: BAIXADO) NÃO serão lançadas:`, 'aviso');
+        outras.slice(0, 10).forEach(r => log(`  · ${r.status} · ${r.cliente} · ${brl(r.valor)} · vence ${r.venc}`));
+      }
+
+      log('');
+      log(`Lendo do sistema as parcelas com vencimento até ${corte} (só leitura, pode demorar)...`);
+      const snap = await colContasReceber().where('data_vencimento', '<=', corte).get();
+      const sys = snap.docs.map(d => ({ _ref: d.ref, _id: d.id, ...d.data() }));
+      const jaCarregadas = sys.filter(c => c.recarga_planilha);
+      const doSistema = sys.filter(c => !c.recarga_planilha && criadaPeloSistema(c));
+      const antigas = sys.filter(c => !c.recarga_planilha && !criadaPeloSistema(c));
+      log(`  ${sys.length} parcelas no sistema até ${corte}`);
+      log(`  por status: ${fmtObj(contar(sys, c => c.status || '(sem status)'))}`);
+      log(`  por ano de vencimento: ${fmtObj(contar(sys, c => String(c.data_vencimento).slice(0, 4)))}`);
+      log(`  criadas pelo próprio sistema (pedido/junção) — NÃO serão apagadas: ${doSistema.length}`, doSistema.length ? 'aviso' : '');
+      log(`  de uma recarga anterior desta página: ${jaCarregadas.length}`);
+      log(`  ANTIGAS, que serão apagadas: ${antigas.length}`, 'aviso');
+
+      // planilha x parcelas do próprio sistema (essas ficam; não lançar a planilha em cima)
+      const { par: parSis } = casar(importaveis, doSistema);
+      const aLancar = importaveis.filter((r, i) => !parSis.has(i));
+      if (parSis.size) log(`  ${parSis.size} linha(s) da planilha já existem como parcela criada pelo sistema — não serão lançadas de novo.`);
+
+      // avisos de segurança: o que existe só no sistema
+      const { par, usados } = casar(aLancar, antigas);
+      const pagoNoSistemaAbertoNaPlanilha = [];
+      par.forEach((si, ri) => { if (antigas[si].status === 'pago' && aLancar[ri].status === 'ABERTO') pagoNoSistemaAbertoNaPlanilha.push({ s: antigas[si], r: aLancar[ri] }); });
+      const soNoSistema = antigas.filter((s, i) => !usados.has(i));
+      const abertasSoNoSistema = soNoSistema.filter(s => s.status === 'aberto');
+      const vendTrocado = [...par.entries()].filter(([ri, si]) => antigas[si].vendedor_anterior != null && antigas[si].vendedor && antigas[si].vendedor !== (aLancar[ri].vendedor || 'SERGIO')).length;
+
+      log('');
+      log(`AVISOS (confira antes de recarregar):`, 'aviso');
+      log(`  1) Pagas no sistema e ABERTAS na planilha: ${pagoNoSistemaAbertoNaPlanilha.length}` + (pagoNoSistemaAbertoNaPlanilha.length ? ' — depois da recarga elas voltariam a aparecer em aberto!' : ''), pagoNoSistemaAbertoNaPlanilha.length ? 'err' : 'ok');
+      pagoNoSistemaAbertoNaPlanilha.slice(0, 25).forEach(({ s, r }) => log(`     · ${s.cliente} · ${brl(s.valor_pago != null ? s.valor_pago : s.valor)} · vence ${s.data_vencimento} · paga em ${s.data_pagamento || '?'}`));
+      log(`  2) Só no sistema, sem parcela igual na planilha: ${soNoSistema.length} (${abertasSoNoSistema.length} em aberto, ${soNoSistema.length - abertasSoNoSistema.length} pagas) — seriam perdidas`, soNoSistema.length ? 'aviso' : 'ok');
+      abertasSoNoSistema.slice(0, 25).forEach(s => log(`     · EM ABERTO: ${s.cliente} · ${brl(s.valor)} · vence ${s.data_vencimento}`));
+      if (abertasSoNoSistema.length > 25) log(`     ... e mais ${abertasSoNoSistema.length - 25} em aberto`);
+      log(`  3) Vendedor trocado à mão no sistema que a planilha vai sobrescrever: ${vendTrocado}`, vendTrocado ? 'aviso' : 'ok');
+
+      const somaNovas = aLancar.reduce((a, r) => a + r.valor, 0);
+      log('');
+      log(`RESUMO: apagar ${antigas.length} parcelas antigas · lançar ${aLancar.length} da planilha (${brl(somaNovas)}) · manter ${doSistema.length} criadas pelo sistema · não mexer em nada com vencimento depois de ${corte}`, 'ok');
+      if (jaCarregadas.length) log(`⚠ Já existem ${jaCarregadas.length} parcelas de uma recarga anterior: a página NÃO lançará a planilha de novo (só apagará as antigas que sobraram).`, 'aviso');
+      const ex = aLancar[0];
+      if (ex) log('  exemplo de parcela que será criada: ' + JSON.stringify(novaParcela(ex, totaisPorNF(todas), '2026-12-10')));
+
+      plano = { corte, todas, aLancar, antigas, jaCarregadas, totNF: totaisPorNF(todas), soNoSistema: soNoSistema.length };
+      log('');
+      log('✓ Conferência pronta. Nada foi gravado nem apagado. Se está tudo certo, use o passo 2.', 'ok');
+    }
+
+    async function recarregar() {
+      if (!plano) throw new Error('Faça o passo 1 antes.');
+      const { corte, aLancar, antigas, jaCarregadas, totNF } = plano;
+      const digitado = prompt(
+        `VOU FAZER:\n\n` +
+        `1) Baixar uma cópia das ${antigas.length} parcelas antigas.\n` +
+        `2) Lançar ${jaCarregadas.length ? '0 (já foram lançadas antes)' : aLancar.length} parcelas da planilha.\n` +
+        `3) Apagar ${antigas.length} parcelas antigas (vencimento até ${corte}).\n` +
+        `4) Recalcular o total "pago".\n\n` +
+        `Nada com vencimento depois de ${corte} é tocado.\n\n` +
+        `Digite RECARREGAR para confirmar:`);
+      if (digitado !== 'RECARREGAR') { log('Cancelado — nada foi gravado nem apagado.'); return; }
+
+      const etiqueta = hojeISO();
+      if (antigas.length) {
+        log('Baixando a cópia de segurança...');
+        baixarArquivo(`contas-receber-apagadas-ate-${corte}-${etiqueta}.json`, JSON.stringify(antigas.map(({ _ref, ...c }) => c)), 'application/json');
+        await new Promise(r => setTimeout(r, 1500));
+        if (!confirm('A cópia baixou? Olhe a pasta Downloads. Só clique OK se o arquivo apareceu lá.\n\nOK = continuar · Cancelar = parar sem mudar nada')) {
+          log('Parado antes de gravar. Nada foi alterado.', 'aviso'); return;
+        }
+      }
+
+      if (jaCarregadas.length) {
+        log('Parcelas da planilha já estão no sistema (recarga anterior) — pulando o lançamento.', 'aviso');
+      } else if (aLancar.length) {
+        log(`Lançando ${aLancar.length} parcelas da planilha...`);
+        for (let i = 0; i < aLancar.length; i += 400) {
+          const batch = db.batch();
+          aLancar.slice(i, i + 400).forEach(r => batch.set(colContasReceber().doc(), { ...novaParcela(r, totNF, etiqueta), criado_em: firebase.firestore.FieldValue.serverTimestamp() }));
+          await batch.commit();
+          log(`  ${Math.min(i + 400, aLancar.length)}/${aLancar.length}`);
+        }
+        log(`✓ ${aLancar.length} parcelas lançadas.`, 'ok');
+      }
+
+      if (antigas.length) {
+        log(`Apagando ${antigas.length} parcelas antigas...`);
+        for (let i = 0; i < antigas.length; i += 400) {
+          const batch = db.batch();
+          antigas.slice(i, i + 400).forEach(c => batch.delete(c._ref));
+          await batch.commit();
+          log(`  ${Math.min(i + 400, antigas.length)}/${antigas.length} apagadas`);
+        }
+        log(`✓ ${antigas.length} parcelas antigas apagadas.`, 'ok');
+      }
+
+      log('Recalculando o total "pago" do Financeiro...');
+      const r = await recalcularAgregadosContas();
+      log(`✓ Total pago agora: ${r.qtd} contas somando ${brl(r.total)}`, 'ok');
+      log('');
+      log('✓✓ TERMINOU. Atualize a tela do Financeiro (F5).', 'ok');
+      plano = null;
+    }
+
+    protegerRota().then(() => log('Pronto. Escolha a planilha e clique em "Só conferir".'));
+  </script>
+</body>
+</html>
