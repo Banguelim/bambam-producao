@@ -25,7 +25,7 @@
 
   <div class="wrap" style="max-width:800px">
     <h1>Recarregar Contas a Receber</h1>
-    <div style="font-size:12px;color:#fcd34d;margin:-6px 0 10px">versão 1 · 10/12/2026 · apaga até a data limite e lança a planilha no lugar</div>
+    <div style="font-size:12px;color:#fcd34d;margin:-6px 0 10px">versão 2 · 10/12/2026 · apaga até a data limite, lança a planilha e confere o resultado</div>
     <p style="color:var(--text-secondary);font-size:13px;margin-bottom:16px">
       Apaga as parcelas com <b>vencimento até a data limite</b> e lança no lugar as parcelas da planilha
       (também até a data limite). O que vence <b>depois</b> da data limite fica como está no sistema.
@@ -54,6 +54,15 @@
         Só funciona depois do passo 1, com a mesma planilha e a mesma data.
       </div>
       <button class="btn btn-primary" id="btn-recarregar" disabled style="background:var(--text-danger)" onclick="rodar(this, recarregar)">Recarregar</button>
+    </div>
+
+    <div class="step">
+      <h3>3. Conferir o resultado (só leitura)</h3>
+      <div class="info">
+        Compara o sistema com a planilha: quantidade de parcelas, por status, soma dos valores e soma dos pagos.
+        O passo 2 já faz isso no final; este botão serve para repetir quando quiser (escolha a mesma planilha e a mesma data).
+      </div>
+      <button class="btn btn-primary" onclick="rodar(this, conferirResultado)">Conferir resultado</button>
     </div>
 
     <div id="log" class="log">Aguardando...</div>
@@ -245,6 +254,8 @@
         }
         rows.push(linha);
       }
+      const totalTopo = aoa.slice(0, h).map(r => Number(r[col['VALOR']])).find(v => isFinite(v) && v > 1000);
+      rows.totalTopo = totalTopo == null ? null : totalTopo;
       return rows;
     }
 
@@ -279,7 +290,7 @@
         valor: r.valor,
         data_emissao: r.emissao || '',
         data_vencimento: r.venc,
-        status: quitado ? 'pago' : 'aberto',
+        status: quitado ? 'pago' : (r.status === 'BAIXADO' ? 'baixado' : 'aberto'),
         data_pagamento: quitado ? (r.pag || r.venc) : null,
         valor_pago: quitado ? (r.valPag != null ? r.valPag : r.valor) : null,
         historico: r.hist || '',
@@ -300,6 +311,62 @@
     const contar = (lista, f) => lista.reduce((o, x) => { const k = f(x); o[k] = (o[k] || 0) + 1; return o; }, {});
     const fmtObj = o => Object.entries(o).sort().map(([k, n]) => `${k}: ${n}`).join(' · ');
 
+    const r2 = v => Math.round(v * 100) / 100;
+    function resumoEsperado(linhas) {
+      return {
+        n: linhas.length,
+        porStatus: contar(linhas, r => r.status),
+        valor: r2(linhas.reduce((a, r) => a + r.valor, 0)),
+        pago: r2(linhas.filter(r => r.status === 'QUITADO').reduce((a, r) => a + (r.valPag != null ? r.valPag : r.valor), 0))
+      };
+    }
+    // Lê o sistema de novo e compara com a planilha
+    async function verificarResultado(todas, corte) {
+      log('');
+      log('CONFERINDO O RESULTADO (lendo o sistema de novo)...');
+      const snap = await colContasReceber().where('data_vencimento', '<=', corte).get();
+      const sys = snap.docs.map(d => ({ _id: d.id, ...d.data() }));
+      const daPlanilha = sys.filter(c => c.recarga_planilha);
+      const doSistema = sys.filter(c => !c.recarga_planilha && criadaPeloSistema(c));
+      const sobraram = sys.filter(c => !c.recarga_planilha && !criadaPeloSistema(c));
+      const ateCorte = todas.filter(r => r.venc <= corte && (r.status === 'QUITADO' || r.status === 'ABERTO' || r.status === 'BAIXADO'));
+      const { par } = casar(ateCorte, doSistema);
+      const esperadas = ateCorte.filter((r, i) => !par.has(i));
+      const esp = resumoEsperado(esperadas);
+      const mapa = { pago: 'QUITADO', aberto: 'ABERTO', baixado: 'BAIXADO' };
+      const real = {
+        n: daPlanilha.length,
+        porStatus: contar(daPlanilha, c => mapa[c.status] || c.status),
+        valor: r2(daPlanilha.reduce((a, c) => a + (c.valor || 0), 0)),
+        pago: r2(daPlanilha.filter(c => c.status === 'pago').reduce((a, c) => a + (c.valor_pago != null ? c.valor_pago : c.valor || 0), 0))
+      };
+      const linha = (nome, a, b, tipo) => {
+        const ok = tipo === 'n' || tipo === 'txt' ? String(a) === String(b) : Math.abs(a - b) < 0.01;
+        log(`  ${ok ? '✓' : '✗'} ${nome}: planilha ${tipo === 'n' || tipo === 'txt' ? a : brl(a)} · sistema ${tipo === 'n' || tipo === 'txt' ? b : brl(b)}`, ok ? 'ok' : 'err');
+        return ok;
+      };
+      const oks = [
+        linha('parcelas', esp.n, real.n, 'n'),
+        linha('por status', fmtObj(esp.porStatus), fmtObj(real.porStatus), 'txt'),
+        linha('soma da coluna VALOR', esp.valor, real.valor),
+        linha('soma paga (VAL. PAG.)', esp.pago, real.pago)
+      ];
+      const ok4 = sobraram.length === 0;
+      log(`  ${ok4 ? '✓' : '✗'} parcelas antigas que sobraram no sistema até ${corte}: ${sobraram.length}`, ok4 ? 'ok' : 'err');
+      log(`  parcelas criadas pelo sistema mantidas: ${doSistema.length}`);
+      const tudo = oks.every(Boolean) && ok4;
+      log(tudo ? '✓✓ O SISTEMA BATE COM A PLANILHA.' : '✗ Há diferenças — copie este texto e cole no chat com o Claude.', tudo ? 'ok' : 'err');
+    }
+
+    async function conferirResultado() {
+      const f = document.getElementById('arq').files[0];
+      if (!f) throw new Error('Escolha a planilha (.xlsx ou .xlsm).');
+      const corte = document.getElementById('corte').value;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(corte)) throw new Error('Preencha a data limite.');
+      const todas = await lerPlanilha(f);
+      await verificarResultado(todas, corte);
+    }
+
     async function conferir() {
       plano = null;
       const f = document.getElementById('arq').files[0];
@@ -315,14 +382,19 @@
       log(`  ${todas.length} parcelas na planilha · vencimento de ${todas.map(r => r.venc).sort()[0]} até ${todas.map(r => r.venc).sort().pop()}`);
       log(`  status: ${fmtObj(contar(todas, r => r.status))}`);
       if (corrigidas.length) log(`⚠ ${corrigidas.length} linha(s) com VALOR enorme errado na planilha foram trocadas pelo valor pago.`, 'aviso');
+      const somaTodas = todas.reduce((a, r) => a + (r.valorPlanilha != null ? r.valorPlanilha : r.valor), 0);
+      if (todas.totalTopo != null) {
+        const okTopo = Math.abs(somaTodas - todas.totalTopo) < 0.5;
+        log(`  soma da coluna VALOR lida: ${brl(somaTodas)} · total que a própria planilha mostra no topo: ${brl(todas.totalTopo)} ${okTopo ? '✓ bate' : '✗ NÃO BATE — alguma linha não foi lida'}`, okTopo ? 'ok' : 'err');
+      }
 
       const ateCorte = todas.filter(r => r.venc <= corte);
       const depois = todas.length - ateCorte.length;
-      const importaveis = ateCorte.filter(r => r.status === 'QUITADO' || r.status === 'ABERTO');
-      const outras = ateCorte.filter(r => !(r.status === 'QUITADO' || r.status === 'ABERTO'));
+      const importaveis = ateCorte.filter(r => r.status === 'QUITADO' || r.status === 'ABERTO' || r.status === 'BAIXADO');
+      const outras = ateCorte.filter(r => !(r.status === 'QUITADO' || r.status === 'ABERTO' || r.status === 'BAIXADO'));
       log(`  até ${corte}: ${ateCorte.length} parcelas (${importaveis.length} serão lançadas) · depois da data: ${depois} (ignoradas, ficam como estão no sistema)`);
       if (outras.length) {
-        log(`⚠ ${outras.length} parcela(s) com outro status (ex.: BAIXADO) NÃO serão lançadas:`, 'aviso');
+        log(`⚠ ${outras.length} parcela(s) com status desconhecido NÃO serão lançadas:`, 'aviso');
         outras.slice(0, 10).forEach(r => log(`  · ${r.status} · ${r.cliente} · ${brl(r.valor)} · vence ${r.venc}`));
       }
 
@@ -363,6 +435,10 @@
       log(`  3) Vendedor trocado à mão no sistema que a planilha vai sobrescrever: ${vendTrocado}`, vendTrocado ? 'aviso' : 'ok');
 
       const somaNovas = aLancar.reduce((a, r) => a + r.valor, 0);
+      const esp = resumoEsperado(ateCorte);
+      log('');
+      log(`A PLANILHA até ${corte}: ${esp.n} parcelas (${fmtObj(esp.porStatus)}) · soma VALOR ${brl(esp.valor)} · soma paga ${brl(esp.pago)}`, 'ok');
+      log(`  Depois da recarga, o sistema deve ter até ${corte} exatamente essas parcelas (mais as criadas pelo sistema, se houver).`);
       log('');
       log(`RESUMO: apagar ${antigas.length} parcelas antigas · lançar ${aLancar.length} da planilha (${brl(somaNovas)}) · manter ${doSistema.length} criadas pelo sistema · não mexer em nada com vencimento depois de ${corte}`, 'ok');
       if (jaCarregadas.length) log(`⚠ Já existem ${jaCarregadas.length} parcelas de uma recarga anterior: a página NÃO lançará a planilha de novo (só apagará as antigas que sobraram).`, 'aviso');
@@ -424,6 +500,7 @@
       log('Recalculando o total "pago" do Financeiro...');
       const r = await recalcularAgregadosContas();
       log(`✓ Total pago agora: ${r.qtd} contas somando ${brl(r.total)}`, 'ok');
+      await verificarResultado(plano.todas, corte);
       log('');
       log('✓✓ TERMINOU. Atualize a tela do Financeiro (F5).', 'ok');
       plano = null;
